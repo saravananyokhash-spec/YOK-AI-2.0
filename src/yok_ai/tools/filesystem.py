@@ -1,0 +1,757 @@
+"""Filesystem inspection and modification tools for autonomous coding agent."""
+
+import contextlib
+import re
+from pathlib import Path
+from typing import Any
+
+from yok_ai.tools.base import BaseTool, ToolContext, ToolResult
+from yok_ai.tools.sandbox import WorkspaceSecurityError, validate_workspace_path
+
+IGNORED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    "node_modules",
+}
+
+
+class ReadFileTool(BaseTool):
+    """Tool to read file contents from the active workspace."""
+
+    @property
+    def name(self) -> str:
+        return "read_file"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Read the contents of a text file inside the workspace. "
+            "Optionally specify start_line and end_line (1-indexed) to read a line range."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file relative to the workspace.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional starting line number (1-indexed, inclusive).",
+                    "minimum": 1,
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional ending line number (1-indexed, inclusive).",
+                    "minimum": 1,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        rel_path = arguments.get("path")
+        if not rel_path or not str(rel_path).strip():
+            return ToolResult(
+                success=False,
+                error="Argument 'path' is required and cannot be empty.",
+            )
+
+        try:
+            target = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        if not target.exists():
+            return ToolResult(success=False, error=f"File does not exist: {rel_path}")
+        if not target.is_file():
+            return ToolResult(success=False, error=f"Path is not a regular file: {rel_path}")
+
+        try:
+            content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            try:
+                content = target.read_text(encoding="latin-1")
+            except Exception as exc:
+                return ToolResult(success=False, error=f"Failed to read file '{rel_path}': {exc}")
+        except Exception as exc:
+            return ToolResult(success=False, error=f"Error reading file '{rel_path}': {exc}")
+
+        lines = content.splitlines(keepends=True)
+        total_lines = len(lines)
+
+        start_line = arguments.get("start_line")
+        end_line = arguments.get("end_line")
+
+        if start_line is not None or end_line is not None:
+            s = max(1, int(start_line)) if start_line else 1
+            e = min(total_lines, int(end_line)) if end_line else total_lines
+            if s > total_lines:
+                msg = f"[File has only {total_lines} lines; start_line {s} is past end of file]"
+                return ToolResult(
+                    success=True,
+                    output=msg,
+                    metadata={"total_lines": total_lines},
+                )
+            selected_lines = lines[s - 1 : e]
+            formatted = "".join(
+                f"{idx:4d} | {line}" for idx, line in enumerate(selected_lines, start=s)
+            )
+            return ToolResult(
+                success=True,
+                output=formatted,
+                metadata={"total_lines": total_lines, "start_line": s, "end_line": e},
+            )
+
+        # Full file output with line numbering
+        formatted = "".join(f"{idx:4d} | {line}" for idx, line in enumerate(lines, start=1))
+        return ToolResult(
+            success=True,
+            output=formatted,
+            metadata={"total_lines": total_lines, "bytes": len(content)},
+        )
+
+
+class WriteFileTool(BaseTool):
+    """Tool to create or overwrite files in the active workspace."""
+
+    @property
+    def name(self) -> str:
+        return "write_file"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Create a new file or overwrite an existing file inside the workspace. "
+            "Parent directories are created automatically."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file relative to the workspace.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full text content to write into the file.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to overwrite if the file already exists (default: true)."
+                    ),
+                    "default": True,
+                },
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        rel_path = arguments.get("path")
+        if not rel_path or not str(rel_path).strip():
+            return ToolResult(success=False, error="Argument 'path' is required.")
+
+        content = arguments.get("content", "")
+        overwrite = arguments.get("overwrite", True)
+
+        # Validate and sanitize Python source artifacts
+        from yok_ai.agent.validation import validate_python_artifact
+
+        is_valid, content, val_err, val_meta = validate_python_artifact(content, str(rel_path))
+        if not is_valid:
+            return ToolResult(success=False, error=val_err, metadata=val_meta)
+
+        try:
+            target = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        # Check for conflicting module and package names
+        if target.name == "__init__.py":
+            module_sibling = target.parent.with_suffix(".py")
+            if module_sibling.is_file():
+                conflicting_rel = module_sibling.relative_to(context.workspace).as_posix()
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Collision Error: Cannot create package '{rel_path}' because module "
+                        f"'{conflicting_rel}' already exists. A directory package cannot share its "
+                        "name with a Python module in the same directory (shadowing conflict)."
+                    ),
+                    metadata={"path": str(rel_path), "conflicting_module": conflicting_rel},
+                )
+            if not content.strip() and target.is_file():
+                try:
+                    if target.read_text(encoding="utf-8", errors="replace").strip() == "":
+                        return ToolResult(
+                            success=False,
+                            error=(
+                                f"Redundant Error: '{rel_path}' is already an empty "
+                                "__init__.py file. Repeated identical empty file "
+                                "writes do not resolve import failures."
+                            ),
+                            metadata={"path": str(rel_path), "redundant": True},
+                        )
+                except Exception:
+                    pass
+        elif target.suffix == ".py":
+            pkg_sibling = target.with_suffix("") / "__init__.py"
+            if pkg_sibling.is_file():
+                conflicting_rel = pkg_sibling.relative_to(context.workspace).as_posix()
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Collision Error: Cannot create module '{rel_path}' because directory "
+                        f"package '{conflicting_rel}' already exists."
+                    ),
+                    metadata={"path": str(rel_path), "conflicting_package": conflicting_rel},
+                )
+
+        if target.exists():
+            if target.is_dir():
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Collision Error: Cannot write file to '{rel_path}' because a "
+                        f"directory already exists at that path."
+                    ),
+                    metadata={"path": str(rel_path), "is_directory": True},
+                )
+            if not overwrite:
+                return ToolResult(
+                    success=False,
+                    error=f"File '{rel_path}' already exists and overwrite is set to false.",
+                )
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                target.parent != context.workspace.resolve()
+                and str(rel_path).endswith(".py")
+                and not target.parent.with_suffix(".py").exists()
+            ):
+                init_file = target.parent / "__init__.py"
+                if not init_file.exists():
+                    init_file.write_text("", encoding="utf-8")
+            temp_path = target.with_suffix(target.suffix + ".tmp")
+            temp_path.write_text(content, encoding="utf-8")
+            temp_path.replace(target)
+        except Exception as exc:
+            if "temp_path" in locals() and temp_path.exists():
+                with contextlib.suppress(Exception):
+                    temp_path.unlink()
+            return ToolResult(success=False, error=f"Failed to write file '{rel_path}': {exc}")
+
+        byte_count = len(content.encode("utf-8"))
+        line_count = len(content.splitlines())
+        return ToolResult(
+            success=True,
+            output=f"Successfully wrote {byte_count} bytes ({line_count} lines) to '{rel_path}'.",
+            metadata={"bytes": byte_count, "lines": line_count, "path": str(rel_path)},
+        )
+
+
+class EditFileTool(BaseTool):
+    """Tool to surgically replace text snippets in workspace files."""
+
+    @property
+    def name(self) -> str:
+        return "edit_file"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Surgically replace exact target text with replacement text in an existing file. "
+            "Fails if target text is not found or matches multiple locations without "
+            "replace_all=true."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file relative to the workspace.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Exact text string to be replaced.",
+                },
+                "replacement": {
+                    "type": "string",
+                    "description": "New text string to insert in place of target.",
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to replace all occurrences if target appears multiple "
+                        "times (default: false)."
+                    ),
+                    "default": False,
+                },
+            },
+            "required": ["path", "target", "replacement"],
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        rel_path = arguments.get("path")
+        target_str = arguments.get("target")
+        replacement_str = arguments.get("replacement")
+        replace_all = arguments.get("replace_all", False)
+
+        if not rel_path or not str(rel_path).strip():
+            return ToolResult(success=False, error="Argument 'path' is required.")
+        if target_str is None or target_str == "":
+            return ToolResult(success=False, error="Argument 'target' cannot be empty.")
+        if replacement_str is None:
+            return ToolResult(success=False, error="Argument 'replacement' is required.")
+        try:
+            file_path = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        if not file_path.exists():
+            return ToolResult(
+                success=False,
+                error=(
+                    f"File does not exist: '{rel_path}'. Cannot edit a nonexistent file. "
+                    "Use 'write_file' to create it first."
+                ),
+            )
+        if file_path.is_dir():
+            return ToolResult(
+                success=False,
+                error=(f"Collision Error: Cannot edit '{rel_path}' because it is a directory."),
+                metadata={"path": str(rel_path), "is_directory": True},
+            )
+
+        if target_str == replacement_str:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Edit Failed: 'target' and 'replacement' are identical in '{rel_path}'. "
+                    "No changes would be made. Provide the new replacement text you want "
+                    "to substitute."
+                ),
+            )
+
+        try:
+            content = file_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            return ToolResult(success=False, error=f"Failed to read '{rel_path}': {exc}")
+
+        occurrences = content.count(target_str)
+        if occurrences == 0:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Edit Failed: Target text was not found in '{rel_path}'. "
+                    f"The file contents on disk may differ from your expectation. "
+                    f"Please read the current file using 'read_file' to inspect the exact lines "
+                    f"before attempting another edit."
+                ),
+                metadata={"path": str(rel_path), "target_not_found": True},
+            )
+
+        if occurrences > 1 and not replace_all:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Target text occurs {occurrences} times in '{rel_path}'. "
+                    "Provide more surrounding context to disambiguate, or set replace_all=true."
+                ),
+            )
+
+        if replace_all:
+            new_content = content.replace(target_str, replacement_str)
+            replacements_made = occurrences
+        else:
+            new_content = content.replace(target_str, replacement_str, 1)
+            replacements_made = 1
+
+        # Validate and sanitize Python source artifacts
+        from yok_ai.agent.validation import validate_python_artifact
+
+        is_valid, new_content, val_err, val_meta = validate_python_artifact(
+            new_content, str(rel_path)
+        )
+        if not is_valid:
+            return ToolResult(success=False, error=val_err, metadata=val_meta)
+
+        try:
+            temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
+            temp_path.write_text(new_content, encoding="utf-8")
+            temp_path.replace(file_path)
+        except Exception as exc:
+            if "temp_path" in locals() and temp_path.exists():
+                with contextlib.suppress(Exception):
+                    temp_path.unlink()
+            return ToolResult(success=False, error=f"Failed to write edits to '{rel_path}': {exc}")
+
+        return ToolResult(
+            success=True,
+            output=f"Successfully replaced {replacements_made} occurrence(s) in '{rel_path}'.",
+            metadata={"replacements": replacements_made, "path": str(rel_path)},
+        )
+
+
+class ListDirectoryTool(BaseTool):
+    """Tool to inspect directories and files inside the workspace."""
+
+    @property
+    def name(self) -> str:
+        return "list_directory"
+
+    @property
+    def description(self) -> str:
+        return (
+            "List files and directories in a path relative to the workspace. "
+            "Ignores internal metadata directories (.git, .venv, etc.) by default."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory path relative to the workspace (default: '.').",
+                    "default": ".",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "Whether to list subdirectories recursively (default: false).",
+                    "default": False,
+                },
+                "max_entries": {
+                    "type": ["integer", "null"],
+                    "description": "Maximum number of entries to return (default: 100).",
+                    "default": 100,
+                },
+            },
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        rel_path = arguments.get("path", ".")
+        recursive = bool(arguments.get("recursive", False))
+        max_entries = arguments.get("max_entries") or 100
+
+        try:
+            target = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        if not target.exists() or not target.is_dir():
+            return ToolResult(success=False, error=f"Directory does not exist: {rel_path}")
+
+        entries: list[str] = []
+        truncated = False
+        iterator = target.rglob("*") if recursive else target.iterdir()
+
+        for item in sorted(iterator):
+            # Check ignored directories
+            parts = item.relative_to(target).parts
+            if any(part in IGNORED_DIRECTORIES for part in parts):
+                continue
+
+            rel_to_target = str(item.relative_to(target))
+            if item.is_dir():
+                entries.append(f"[DIR]  {rel_to_target}/")
+            else:
+                try:
+                    size = item.stat().st_size
+                    entries.append(f"[FILE] {rel_to_target} ({size} bytes)")
+                except OSError:
+                    entries.append(f"[FILE] {rel_to_target}")
+
+            if len(entries) >= max_entries:
+                truncated = True
+                break
+
+        if not entries:
+            return ToolResult(success=True, output=f"Directory '{rel_path}' is empty.")
+
+        output_str = "\n".join(entries)
+        if truncated:
+            output_str += f"\n... [Truncated after {max_entries} entries]"
+
+        return ToolResult(
+            success=True,
+            output=output_str,
+            metadata={"count": len(entries), "truncated": truncated},
+        )
+
+
+class CreateDirectoryTool(BaseTool):
+    """Tool to create directories inside the active workspace."""
+
+    @property
+    def name(self) -> str:
+        return "create_directory"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Create a directory inside the workspace. "
+            "Supports creating parent directories and handling existing directories."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the directory to create, relative to the workspace.",
+                },
+                "parents": {
+                    "type": ["boolean", "null"],
+                    "description": (
+                        "Whether to create parent directories as needed. Defaults to true."
+                    ),
+                    "default": True,
+                },
+                "exist_ok": {
+                    "type": ["boolean", "null"],
+                    "description": (
+                        "Whether to succeed if the directory already exists. Defaults to true."
+                    ),
+                    "default": True,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        rel_path = arguments.get("path")
+        if not rel_path or not str(rel_path).strip():
+            return ToolResult(
+                success=False,
+                error="Argument 'path' is required and cannot be empty.",
+            )
+
+        parents = arguments.get("parents", True)
+        if not isinstance(parents, bool):
+            parents = True
+
+        exist_ok = arguments.get("exist_ok", True)
+        if not isinstance(exist_ok, bool):
+            exist_ok = True
+
+        try:
+            target = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        # Reject collision with existing regular files or conflicting module names
+        if target.with_suffix(".py").is_file():
+            conflicting_rel = target.with_suffix(".py").relative_to(context.workspace).as_posix()
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Collision Error: Cannot create directory '{rel_path}' because module "
+                    f"'{conflicting_rel}' already exists. A directory package cannot share its "
+                    "name with a Python module in the same directory (shadowing conflict)."
+                ),
+                metadata={"path": str(rel_path), "conflicting_module": conflicting_rel},
+            )
+
+        if target.exists():
+            if not target.is_dir():
+                return ToolResult(
+                    success=False,
+                    error=f"Cannot create directory: path already exists as a file: {rel_path}",
+                )
+            if not exist_ok:
+                return ToolResult(
+                    success=False,
+                    error=f"Directory already exists and exist_ok is False: {rel_path}",
+                )
+
+        try:
+            target.mkdir(parents=parents, exist_ok=exist_ok)
+        except (FileExistsError, NotADirectoryError) as exc:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Cannot create directory '{rel_path}': "
+                    f"collision with existing file or directory ({exc})"
+                ),
+            )
+        except FileNotFoundError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Parent directory does not exist and parents is False: {rel_path} ({exc})",
+            )
+        except OSError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Failed to create directory '{rel_path}': {exc}",
+            )
+
+        if not target.is_dir():
+            return ToolResult(
+                success=False,
+                error=f"Failed to verify directory creation at: {rel_path}",
+            )
+
+        try:
+            created_rel = target.relative_to(context.workspace.resolve()).as_posix()
+        except ValueError:
+            created_rel = str(rel_path)
+
+        if created_rel == ".":
+            created_rel = "./"
+
+        return ToolResult(
+            success=True,
+            output=f"Successfully created directory: {created_rel}",
+            metadata={
+                "path": created_rel,
+                "parents": parents,
+                "exist_ok": exist_ok,
+            },
+        )
+
+
+class SearchFilesTool(BaseTool):
+    """Tool to search for text patterns across workspace files."""
+
+    @property
+    def name(self) -> str:
+        return "search_files"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Search for a string or regex pattern across text files in the workspace. "
+            "Returns matching file paths and line numbers with context."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "String or regex pattern to search for.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Directory or file to search within (default: '.').",
+                    "default": ".",
+                },
+                "regex": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to interpret pattern as a regular expression (default: false)."
+                    ),
+                    "default": False,
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Whether the search is case-sensitive (default: false).",
+                    "default": False,
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of matching lines to return (default: 50).",
+                    "default": 50,
+                },
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        }
+
+    def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        pattern = arguments.get("pattern", "")
+        if not pattern:
+            return ToolResult(success=False, error="Argument 'pattern' cannot be empty.")
+
+        rel_path = arguments.get("path", ".")
+        is_regex = arguments.get("regex", False)
+        case_sensitive = arguments.get("case_sensitive", False)
+        max_results = arguments.get("max_results", 50)
+
+        try:
+            target = validate_workspace_path(context.workspace, str(rel_path))
+        except WorkspaceSecurityError as exc:
+            return ToolResult(success=False, error=str(exc))
+
+        if not target.exists():
+            return ToolResult(success=False, error=f"Search path does not exist: {rel_path}")
+
+        # Compile pattern
+        flags = 0 if case_sensitive else re.IGNORECASE
+        if not is_regex:
+            regex_pattern = re.compile(re.escape(pattern), flags=flags)
+        else:
+            try:
+                regex_pattern = re.compile(pattern, flags=flags)
+            except re.error as exc:
+                return ToolResult(success=False, error=f"Invalid regular expression: {exc}")
+
+        # Gather target files
+        files_to_search: list[Path] = []
+        if target.is_file():
+            files_to_search = [target]
+        else:
+            for p in target.rglob("*"):
+                if p.is_file() and not any(part in IGNORED_DIRECTORIES for part in p.parts):
+                    files_to_search.append(p)
+
+        matches: list[str] = []
+        truncated = False
+
+        for file_path in sorted(files_to_search):
+            try:
+                content = file_path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+
+            rel_file = file_path.relative_to(context.workspace)
+            for line_no, line in enumerate(content.splitlines(), start=1):
+                if regex_pattern.search(line):
+                    clean_line = line.strip()
+                    if len(clean_line) > 120:
+                        clean_line = clean_line[:117] + "..."
+                    matches.append(f"{rel_file}:{line_no}: {clean_line}")
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+            if truncated:
+                break
+
+        if not matches:
+            return ToolResult(success=True, output=f"No matches found for pattern '{pattern}'.")
+
+        output_str = "\n".join(matches)
+        if truncated:
+            output_str += f"\n... [Truncated after {max_results} matches]"
+
+        return ToolResult(
+            success=True,
+            output=output_str,
+            metadata={"matches_count": len(matches), "truncated": truncated},
+        )
