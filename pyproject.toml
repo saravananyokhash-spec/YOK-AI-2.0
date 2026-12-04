@@ -50,7 +50,7 @@ addopts = "-v --strict-markers"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-exclude = [".venv", "workspaces", "build", "dist"]
+exclude = [".venv", "workspaces", "build", "dist", ".yok_ai"]
 
 [tool.ruff.lint]
 select = [

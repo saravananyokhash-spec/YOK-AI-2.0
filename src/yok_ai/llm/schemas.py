@@ -1,6 +1,6 @@
 """Data schemas for LLM requests, responses, messages, and tools.
 
-Uses Pydantic v2 for structured validation.
+Uses Pydantic v2 for structured validation across all local and cloud providers.
 """
 
 import json
@@ -17,6 +17,9 @@ class Role(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
     TOOL = "tool"
+
+
+MessageRole = Role
 
 
 class ToolCallFunction(BaseModel):
@@ -48,7 +51,9 @@ class ToolCallFunction(BaseModel):
             try:
                 parsed = json.loads(trimmed)
             except json.JSONDecodeError as exc:
-                raise ValueError(f"Malformed JSON string in tool call arguments: {exc}") from exc
+                raise ValueError(
+                    f"Malformed JSON string in tool call arguments: {exc}"
+                ) from exc
             if isinstance(parsed, dict):
                 return parsed
             raise ValueError(
@@ -76,6 +81,7 @@ class ChatMessage(BaseModel):
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None
+    thinking: str | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -141,14 +147,44 @@ class ToolDefinition(BaseModel):
         }
 
 
+class TokenUsage(BaseModel):
+    """Normalized token usage numbers reported by an LLM provider."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+class NormalizedError(BaseModel):
+    """Structured normalized error detail."""
+
+    provider: str
+    error_type: str
+    message: str
+    status_code: int | None = None
+    retryable: bool = False
+    model: str | None = None
+
+
 class ChatRequest(BaseModel):
-    """Request payload for chat completion."""
+    """Unified request payload for chat completion across all providers."""
 
     model: str
     messages: list[ChatMessage]
+    system_prompt: str | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
+    response_schema: dict[str, Any] | None = None
     tools: list[ToolDefinition] | None = None
     stream: bool = False
     options: dict[str, Any] | None = None
+    provider: str | None = None
+    think: bool | None = None
+    keep_alive: str | int | None = None
 
     @field_validator("model")
     @classmethod
@@ -168,15 +204,34 @@ class ChatRequest(BaseModel):
 
     def to_ollama_payload(self) -> dict[str, Any]:
         """Serialize request to Ollama /api/chat JSON payload."""
+        msgs = [m.to_ollama_dict() for m in self.messages]
+        if self.system_prompt and not any(m.get("role") == "system" for m in msgs):
+            msgs.insert(0, {"role": "system", "content": self.system_prompt})
+
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [m.to_ollama_dict() for m in self.messages],
+            "messages": msgs,
             "stream": self.stream,
         }
         if self.tools:
             payload["tools"] = [t.to_ollama_dict() for t in self.tools]
-        if self.options:
-            payload["options"] = self.options
+        if self.think is not None:
+            payload["think"] = self.think
+        if self.keep_alive is not None:
+            payload["keep_alive"] = self.keep_alive
+
+        merged_options = dict(self.options or {})
+        if self.temperature is not None and "temperature" not in merged_options:
+            merged_options["temperature"] = self.temperature
+        if self.max_tokens is not None and "num_predict" not in merged_options:
+            merged_options["num_predict"] = self.max_tokens
+
+        if merged_options:
+            payload["options"] = merged_options
+
+        if self.response_schema is not None and "format" not in payload:
+            payload["format"] = self.response_schema
+
         return payload
 
 
@@ -194,12 +249,40 @@ class ProviderMetadata(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """Response returned by the LLM provider."""
+    """Unified response returned by an LLM provider."""
 
     message: ChatMessage
+    provider: str = "ollama"
+    model: str = ""
     done: bool = True
     done_reason: str | None = None
+    finish_reason: str | None = None
+    latency_seconds: float | None = None
+    token_usage: TokenUsage | None = None
     metadata: ProviderMetadata = Field(default_factory=ProviderMetadata)
+    raw_response: dict[str, Any] | None = None
+    error: NormalizedError | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        """Sync done_reason and finish_reason for backward compatibility."""
+        if self.finish_reason is None and self.done_reason is not None:
+            self.finish_reason = self.done_reason
+        elif self.done_reason is None and self.finish_reason is not None:
+            self.done_reason = self.finish_reason
+
+        # Populate token_usage from provider metadata if not explicitly provided
+        if self.token_usage is None and (
+            self.metadata.prompt_eval_count is not None
+            or self.metadata.eval_count is not None
+        ):
+            p_tok = self.metadata.prompt_eval_count
+            c_tok = self.metadata.eval_count
+            tot = p_tok + c_tok if p_tok is not None and c_tok is not None else None
+            self.token_usage = TokenUsage(
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=tot,
+            )
 
     @property
     def content(self) -> str:
@@ -218,10 +301,12 @@ class ChatResponse(BaseModel):
 
 
 class ModelInfo(BaseModel):
-    """Metadata for an installed model on the provider."""
+    """Metadata for an installed or supported model on a provider."""
 
     name: str
     model: str | None = None
+    provider: str = "ollama"
+    is_cloud: bool = False
     size: int | None = None
     digest: str | None = None
     modified_at: str | None = None

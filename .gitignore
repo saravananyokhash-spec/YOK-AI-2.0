@@ -57,6 +57,10 @@ workspaces/*
 !workspaces/.gitkeep
 
 # Temporary / scratch inspection files
+.yok_ai/
+*.db
+*.sqlite
+*.sqlite3
 verification_*.txt
 *.tmp
 
@@ -67,3 +71,6 @@ verification_*.txt
 *.swo
 .DS_Store
 Thumbs.db
+
+# MVP local verification artifacts
+.mvp/

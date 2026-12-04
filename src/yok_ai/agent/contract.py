@@ -100,7 +100,13 @@ class ProjectContract(BaseModel):
     test_commands: list[str] = Field(default_factory=list)
     expected_behaviors: list[str] = Field(default_factory=list)
     forbidden_paths: list[str] = Field(default_factory=list)
+    module_responsibilities: dict[str, list[str]] = Field(default_factory=dict)
+    dependency_order: list[str] = Field(default_factory=list)
     requires_standalone_functions: bool = False
+    prohibits_test_files: bool = False
+    prohibits_subdirectories: bool = False
+    manual_interaction_requested: bool = False
+    verification_strategy: str = "EXECUTION"
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +212,18 @@ _PROSE_STOPWORDS = {
     "named",
     "called",
     "containing",
+    "close",
+    "closes",
+    "closed",
+    "closing",
+    "repeat",
+    "repeats",
+    "repeated",
+    "repeating",
+    "terminate",
+    "terminates",
+    "terminated",
+    "terminating",
 }
 
 _BUILTIN_NAMES = {
@@ -321,6 +339,46 @@ def extract_project_contract(task: str) -> ProjectContract:
     ):
         name = m.group(1)
         raw_params = m.group(2).strip()
+        raw_params_lower = raw_params.lower()
+        if (
+            re.search(
+                r"\b(?:if|when|otherwise|default|e\.g\.|i\.e\.|example|optional)\b",
+                raw_params_lower,
+            )
+            or raw_params_lower.startswith(
+                (
+                    "e.g",
+                    "eg",
+                    "i.e",
+                    "ie",
+                    "for example",
+                    "see",
+                    "such as",
+                    "like",
+                    "including",
+                    "optional",
+                )
+            )
+            or (raw_params.isupper() and len(raw_params) <= 6)
+            or raw_params.upper()
+            in {
+                "EOF",
+                "CLI",
+                "GUI",
+                "API",
+                "SDK",
+                "URL",
+                "PID",
+                "AST",
+                "REPL",
+                "IO",
+                "STDIN",
+                "STDOUT",
+                "STDERR",
+            }
+        ):
+            continue
+
         if (
             name.isidentifier()
             and name.lower() not in _PROSE_STOPWORDS
@@ -328,7 +386,6 @@ def extract_project_contract(task: str) -> ProjectContract:
             and not name.endswith(("Error", "Exception"))
             and not name[0].isupper()
             and not (name.startswith("test_") or name.endswith("_test"))
-            and not raw_params.lower().startswith("e.g.")
             and name not in seen_fns
         ):
             params = _extract_function_params(raw_params)
@@ -427,7 +484,7 @@ def extract_project_contract(task: str) -> ProjectContract:
         behaviors.append("Arithmetic mean calculation")
     contract.expected_behaviors = behaviors
 
-    # --- 9. Forbidden paths ---
+    # --- 9. Forbidden paths & test file prohibitions ---
     forbidden: list[str] = []
     for m in re.finditer(
         r"\bdo\s+not\s+(?:create|use|write)\s+"
@@ -439,6 +496,107 @@ def extract_project_contract(task: str) -> ProjectContract:
         if len(candidate) > 2:
             forbidden.append(Path(candidate).as_posix())
     contract.forbidden_paths = forbidden
+
+    # Detect explicit test-file prohibition
+    test_prohibition_patterns = [
+        (
+            r"\b(?:do\s+not|never|without)\s+(?:create|generate|write|add)\s+"
+            r"(?:any\s+)?(?:persistent\s+)?test\s+files?\b"
+        ),
+        r"\bno\s+test\s+files?\b",
+        r"\bdo\s+not\s+create\s+tests?\b",
+        r"\bwithout\s+(?:creating\s+)?tests?\b",
+        r"\bprohibit(?:s|ed)?\s+(?:creating\s+)?test\s+files?\b",
+    ]
+    if any(re.search(pat, task, re.IGNORECASE) for pat in test_prohibition_patterns):
+        contract.prohibits_test_files = True
+        contract.test_commands = []
+
+    # Detect explicit prohibition of subdirectories / root-only deliverable requirement
+    root_prohibition_patterns = [
+        r"\bdirectly\s+in\s+(?:the\s+)?workspace\s+root\b",
+        r"\bin\s+(?:the\s+)?workspace\s+root\b",
+        r"\bdirectly\s+in\s+root\b",
+        (
+            r"\b(?:do\s+not|never)\s+create\s+(?:any\s+)?"
+            r"(?:additional\s+|unnecessary\s+|nested\s+)?(?:sub)?director(?:y|ies)\b"
+        ),
+        r"\bno\s+(?:sub)?directories\b",
+        r"\bwithout\s+(?:creating\s+)?(?:sub)?directories\b",
+    ]
+    if any(re.search(pat, task, re.IGNORECASE) for pat in root_prohibition_patterns):
+        contract.prohibits_subdirectories = True
+
+    # Detect explicit request for manual user interaction in PowerShell
+    manual_patterns = [
+        r"\bmanual(?:ly)?\s+(?:user\s+)?interaction\b",
+        r"\bmanual(?:ly)?\s+(?:user\s+)?input\b",
+        r"\b(?:enter|input)\s+(?:the\s+)?values?\s+manually\b",
+        r"\bmanually\s+enter\b",
+        r"\brun\s+(?:the\s+(?:generated\s+)?program\s+)?interactively\b",
+        r"\bexecute\s+(?:the\s+(?:generated\s+)?program\s+)?interactively\b",
+        r"\b(?:run|execute)\s+in\s+interactive\s+mode\b",
+        r"\binteractive\s+execution\s+mode\b",
+        r"\b(?:allow|let)\s+(?:the\s+)?(?:user|operator)\s+(?:to\s+)?(?:enter|type|input)\b",
+        r"\boperator\s+enters?\b",
+        r"\buser\s+enters?\s+manually\b",
+        r"\bask(?:s)?\s+(?:the\s+)?(?:user|operator)\s+interactively\b",
+        r"\binteractive\s+mode\b",
+    ]
+    if any(re.search(pat, task, re.IGNORECASE) for pat in manual_patterns):
+        contract.manual_interaction_requested = True
+
+    # Detect verification strategy
+    if (
+        "menu" in task.lower()
+        or "menu.py" in task.lower()
+        or re.search(r"\bstdin\b|interactive\s+menu|interactive\s+cli", task, re.IGNORECASE)
+    ):
+        contract.verification_strategy = "INTERACTIVE"
+    elif contract.test_commands or any(
+        Path(f).name.startswith("test_") or Path(f).name.endswith("_test.py")
+        for f in contract.required_files
+    ):
+        contract.verification_strategy = "PYTEST"
+    elif contract.execution_commands:
+        contract.verification_strategy = "EXECUTION"
+    else:
+        contract.verification_strategy = "FILESYSTEM"
+
+    # --- 10. Module responsibilities & dependency order ---
+    req_file_names = {Path(f).name for f in contract.required_files}
+    if {"db.py", "student.py"}.issubset(req_file_names) or (
+        "students.db" in task.lower() and "student.py" in task.lower()
+    ):
+        contract.module_responsibilities["db.py"] = ["init_db", "get_connection"]
+        contract.module_responsibilities["student.py"] = [
+            "add_student",
+            "get_student",
+            "get_all_students",
+            "update_student",
+            "delete_student",
+        ]
+        if "main.py" in req_file_names or "main.py" in task.lower():
+            contract.module_responsibilities["main.py"] = ["main"]
+            contract.dependency_order = ["db.py", "student.py", "main.py"]
+        else:
+            contract.dependency_order = ["db.py", "student.py"]
+    else:
+        for m in re.finditer(
+            r"(?:in|for)\s+[`'\"]?([a-zA-Z0-9_\-/\\]+\.py)[`'\"]?\s*:\s*"
+            r"(?:implement|define|functions?)?\s*([^.\n;]+)",
+            task,
+            re.IGNORECASE,
+        ):
+            mod_p = Path(m.group(1)).name
+            fn_blob = m.group(2)
+            extracted = [
+                fn.strip()
+                for fn in re.findall(r"\b([a-z_][a-z0-9_]*)\b", fn_blob)
+                if fn not in _PROSE_STOPWORDS and fn not in _BUILTIN_NAMES
+            ]
+            if extracted and mod_p not in contract.module_responsibilities:
+                contract.module_responsibilities[mod_p] = extracted
 
     return contract
 
@@ -499,6 +657,7 @@ def validate_contract(
         ".venv",
         "venv",
         ".mypy_cache",
+        ".yok_ai",
     }
 
     # --- 1. Verify required files exist ---
@@ -579,7 +738,7 @@ def validate_contract(
 
     for py_file in py_files:
         try:
-            content = py_file.read_text(encoding="utf-8", errors="replace")
+            content = py_file.read_text(encoding="utf-8-sig", errors="replace")
             tree = ast.parse(content, filename=str(py_file))
         except Exception:
             continue
@@ -689,6 +848,125 @@ def validate_contract(
                 )
             )
 
+    # --- 6. Check prohibited test files ---
+    if contract.prohibits_test_files:
+        for py_p in workspace.rglob("*.py"):
+            parts = py_p.parts
+            if any(
+                part in {".venv", "venv", ".git", "__pycache__", ".pytest_cache"} for part in parts
+            ):
+                continue
+            rel = py_p.relative_to(workspace).as_posix()
+            if py_p.name.startswith("test_") or py_p.name.endswith("_test.py") or "tests/" in rel:
+                violations.append(
+                    ContractViolation(
+                        category="forbidden_test_file",
+                        description=(
+                            f"Forbidden test file '{rel}' exists, but test-file creation "
+                            "is prohibited."
+                        ),
+                        file_path=rel,
+                        expected="absent",
+                        actual="exists",
+                    )
+                )
+
+    # --- 7. Check module responsibilities ---
+    for mod_name, expected_fns in contract.module_responsibilities.items():
+        mod_file = None
+        for p in workspace.rglob("*.py"):
+            if not any(part in ignore_dirs for part in p.parts) and (
+                p.name == mod_name or p.relative_to(workspace).as_posix() == mod_name
+            ):
+                mod_file = p
+                break
+
+        if not mod_file or not mod_file.is_file():
+            continue
+
+        try:
+            tree = ast.parse(
+                mod_file.read_text(encoding="utf-8-sig", errors="replace"),
+                filename=str(mod_file),
+            )
+            top_fns = _ast_get_top_level_functions(tree)
+            for fn in expected_fns:
+                if fn not in top_fns:
+                    api_ok = False
+                    misplaced_in = None
+                    for other_fn, (_, other_file) in all_top_level_fns.items():
+                        if other_fn == fn and Path(other_file).name != Path(mod_name).name:
+                            misplaced_in = other_file
+                            break
+                    if misplaced_in:
+                        violations.append(
+                            ContractViolation(
+                                category="responsibility",
+                                description=(
+                                    f"Module responsibility violation: Function '{fn}' "
+                                    f"must be defined in '{mod_name}', but was defined in "
+                                    f"'{misplaced_in}'."
+                                ),
+                                file_path=mod_name,
+                                expected=f"defined in {mod_name}",
+                                actual=f"defined in {misplaced_in}",
+                            )
+                        )
+                    else:
+                        violations.append(
+                            ContractViolation(
+                                category="responsibility",
+                                description=(
+                                    f"Module responsibility violation: Function '{fn}' "
+                                    f"is required in '{mod_name}' but is missing."
+                                ),
+                                file_path=mod_name,
+                                expected=f"defined in {mod_name}",
+                                actual="missing",
+                            )
+                        )
+        except Exception:
+            pass
+
+    # --- 8. Check prohibited subdirectories / root-only constraint ---
+    if contract.prohibits_subdirectories:
+        for item in workspace.iterdir():
+            if (
+                item.is_dir()
+                and item.name not in ignore_dirs
+                and not item.name.startswith(".")
+            ):
+                violations.append(
+                    ContractViolation(
+                        category="forbidden_directory",
+                        description=(
+                            f"Prohibited directory '{item.name}' exists. Deliverables must be "
+                            "placed directly in workspace root without creating subdirectories."
+                        ),
+                        file_path=item.name,
+                        expected="no subdirectories",
+                        actual=f"directory '{item.name}' exists",
+                    )
+                )
+        for p in workspace.rglob("*"):
+            if p.is_file():
+                rel = p.relative_to(workspace)
+                if len(rel.parts) > 1 and not any(
+                    part in ignore_dirs or part.startswith(".") for part in rel.parts
+                ):
+                    violations.append(
+                        ContractViolation(
+                            category="forbidden_directory",
+                            description=(
+                                f"File '{rel.as_posix()}' was created inside a subdirectory. "
+                                "All files must be created directly in the workspace root."
+                            ),
+                            file_path=rel.as_posix(),
+                            expected="workspace root",
+                            actual=rel.as_posix(),
+                        )
+                    )
+
     # --- Build result ---
     result = ContractValidationResult(
         violations=violations,
@@ -767,6 +1045,58 @@ def format_contract_for_prompt(
         lines.append("Forbidden Paths (must NOT create):")
         for p in contract.forbidden_paths:
             lines.append(f"  - {p}")
+
+    if contract.module_responsibilities:
+        lines.append("Module Responsibilities & Architectural Boundaries:")
+        for mod, fns in contract.module_responsibilities.items():
+            lines.append(f"  - {mod}: {', '.join(fns)}")
+
+    if contract.dependency_order:
+        lines.append(
+            f"Recommended Generation Order (Dependency Order): "
+            f"{' -> '.join(contract.dependency_order)}"
+        )
+
+    if contract.prohibits_test_files:
+        lines.append(
+            "TEST FILE PROHIBITION: The user strictly prohibited creating test files. "
+            "Do NOT create any test files (e.g. 'test_*.py' or 'tests/'). "
+            "Verify deliverables exclusively through execution commands or interactive stdin."
+        )
+
+    if contract.prohibits_subdirectories:
+        lines.append(
+            "WORKSPACE ROOT CONSTRAINT: All files must be created directly in the "
+            "workspace root. Do NOT create any subdirectories or nested folders."
+        )
+
+    if contract.manual_interaction_requested:
+        lines.append(
+            "MANUAL USER INTERACTION REQUIRED:\n"
+            "  * The user explicitly requested manual interaction. Execute the program using "
+            "'run_shell_command' with execution_mode='interactive' and WITHOUT 'stdin_data'.\n"
+            "  * The operator will enter values directly in PowerShell.\n"
+            "  * Operator authorization will be requested before launching the program.\n"
+            "  * Automated verification will run separately in captured mode."
+        )
+
+    if contract.verification_strategy == "INTERACTIVE":
+        lines.append(
+            "VERIFICATION STRATEGY: Interactive Stdin Verification.\n"
+            "  * Execute the script with 'run_shell_command' supplying inputs via 'stdin' "
+            "(e.g. stdin='1\\n2\\n4\\n').\n"
+            "  * NEVER run pytest on this program — it is an interactive CLI application, "
+            "not a pytest test module!"
+        )
+    elif contract.verification_strategy == "PYTEST":
+        lines.append(
+            "VERIFICATION STRATEGY: Run pytest on requested test files "
+            "(e.g. python -m pytest test_*.py)."
+        )
+    elif contract.verification_strategy == "EXECUTION":
+        lines.append(
+            "VERIFICATION STRATEGY: Execute script via run_shell_command (e.g. python <script>.py)."
+        )
 
     lines.append(
         "NOTICE: These requirements are authoritative. "

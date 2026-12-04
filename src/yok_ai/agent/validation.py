@@ -88,7 +88,7 @@ def validate_python_syntax(
         (is_valid, error_message, metadata, parsed_ast)
     """
     try:
-        tree = ast.parse(content, filename=file_path or "<string>")
+        tree = ast.parse(content.removeprefix("\ufeff"), filename=file_path or "<string>")
         return True, None, {}, tree
     except (SyntaxError, IndentationError) as exc:
         lineno = exc.lineno or 1
@@ -96,7 +96,31 @@ def validate_python_syntax(
         error_name = type(exc).__name__
         line_text = exc.text.strip() if exc.text else ""
 
-        if re.search(r"\bdef\s+\w+.*:\s*(?:if|for|while|try|with|return|raise)\b", line_text):
+        lines = content.splitlines()
+        start_idx = max(0, lineno - 3)
+        end_idx = min(len(lines), lineno + 2)
+        snippet_lines = [
+            f"{' >' if i + 1 == lineno else '  '} {i + 1:3d} | {lines[i]}"
+            for i in range(start_idx, end_idx)
+        ]
+        code_snippet = "\n".join(snippet_lines)
+
+        msg_lower = str(exc.msg).lower()
+        if (
+            "unterminated string literal" in msg_lower
+            or "unterminated f-string literal" in msg_lower
+            or "eol while scanning string literal" in msg_lower
+            or "unterminated triple-quoted string literal" in msg_lower
+            or ("unterminated" in msg_lower and "literal" in msg_lower)
+        ):
+            suggestion = (
+                f"Multiline string / f-string syntax error on line {lineno}: A string literal was "
+                "not properly closed. In Python, single or double quoted strings cannot contain "
+                "unescaped physical newlines. Use separate print statements (e.g. print(...); "
+                "print(...)), explicit escaped newlines (\\n) in a single-line string literal, "
+                "or standard triple quotes ('''...''' or \"\"\"...\"\"\")."
+            )
+        elif re.search(r"\bdef\s+\w+.*:\s*(?:if|for|while|try|with|return|raise)\b", line_text):
             line_snip = line_text[:60]
             suggestion = (
                 f"Do not write compound functions on a single line ('{line_snip}'). "
@@ -111,14 +135,14 @@ def validate_python_syntax(
                 f"Fix the indentation on line {lineno}. Python requires consistent indentation "
                 "(use 4 spaces per indentation level)."
             )
-        elif "unexpected eof" in str(exc.msg).lower():
+        elif "unexpected eof" in msg_lower:
             suggestion = (
                 f"The file ends unexpectedly at line {lineno}. Ensure all functions, classes, "
                 "parentheses, brackets, and quotes are properly closed."
             )
-        elif "expected ':'" in str(exc.msg).lower():
+        elif "expected ':'" in msg_lower:
             suggestion = f"Add a colon ':' at the end of the statement header on line {lineno}."
-        elif "invalid syntax" in str(exc.msg).lower():
+        elif "invalid syntax" in msg_lower:
             suggestion = (
                 f"Inspect line {lineno} ('{line_text}') for invalid syntax, missing operators, "
                 "or leftover markdown formatting."
@@ -132,17 +156,31 @@ def validate_python_syntax(
             f"- Error Type: {error_name}\n"
             f"- Line: {lineno} (Column: {col_offset})\n"
             f"- Message: {exc.msg}\n"
-            f"- Code: {line_text}\n"
-            f"- Suggested Corrective Action: {suggestion}"
+            f"- Offending Source Line: {line_text}\n"
+            f"- Relevant Snippet:\n```python\n{code_snippet}\n```\n"
+            f"- Suggested Corrective Action: {suggestion}\n"
+            f"- CRITICAL NOTICE: '{file_path}' was NOT written to disk because of this "
+            "syntax error.\n"
+            "Do NOT use 'read_file' or 'edit_file'. Call 'write_file' with complete, corrected "
+            "Python code.\n"
+            "- CRITICAL REQUIREMENT: Your next candidate MUST differ from this rejected candidate. "
+            "Preserve all original task requirements."
         )
         metadata = {
             "path": file_path,
+            "filename": file_path,
             "syntax_error": True,
             "error_type": error_name,
+            "exception_type": error_name,
             "line": lineno,
+            "lineno": lineno,
             "column": col_offset,
+            "col_offset": col_offset,
             "message": exc.msg,
             "code": line_text,
+            "failing_line": line_text,
+            "failing_source": line_text,
+            "rejected_snippet": code_snippet,
         }
         return False, error_msg, metadata, None
 
@@ -300,8 +338,13 @@ def check_production_file_safety(tree: ast.AST, file_path: str = "") -> tuple[bo
         ):
             return False, (
                 f"Production File Safety Error in '{file_path}': Found test function '{node.name}' "
-                f"at line {node.lineno} in production file. All test functions must be defined in "
-                "a test file (e.g. 'test_*.py'), not in production modules."
+                f"at line {node.lineno} in production file.\n"
+                "- The edit was not applied. The production file remains unchanged.\n"
+                "- Do not retry the same edit or add test functions to this production file.\n"
+                "- Production files must contain application code only.\n"
+                "- Use an appropriate external or ephemeral verification mechanism "
+                "(e.g. 'run_shell_command' with 'stdin' for interactive CLI applications, or a "
+                "separate test file like 'test_*.py' only when requested)."
             )
 
     for node in ast.walk(tree):
@@ -310,14 +353,18 @@ def check_production_file_safety(tree: ast.AST, file_path: str = "") -> tuple[bo
                 if alias.name == "pytest" or alias.asname == "pytest":
                     return False, (
                         f"Production File Safety Error in '{file_path}': Production code must not "
-                        "import 'pytest'. Test frameworks and assertions belong exclusively in "
-                        "test files (e.g. 'test_*.py')."
+                        "import 'pytest'.\n"
+                        "- The edit was not applied. The production file remains unchanged.\n"
+                        "- Do not retry the same edit. Test frameworks and assertions belong "
+                        "exclusively in test files (e.g. 'test_*.py') when requested."
                     )
         elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
             return False, (
                 f"Production File Safety Error in '{file_path}': Production code must not "
-                "import from 'pytest'. Test frameworks and assertions belong exclusively in "
-                "test files (e.g. 'test_*.py')."
+                "import from 'pytest'.\n"
+                "- The edit was not applied. The production file remains unchanged.\n"
+                "- Do not retry the same edit. Test frameworks and assertions belong "
+                "exclusively in test files (e.g. 'test_*.py') when requested."
             )
 
     return True, None
@@ -353,8 +400,46 @@ def check_test_file_safety(tree: ast.AST, file_path: str = "") -> tuple[bool, st
     return True, None
 
 
+def check_unrequested_authorization_prompts(
+    tree: ast.AST, file_path: str = ""
+) -> tuple[bool, str | None]:
+    """Ensure child Python code does not prompt for operator security authorization."""
+    file_name = Path(file_path).name.lower() if file_path else ""
+    is_test = file_name.startswith("test_") or file_name.endswith("_test.py")
+    if is_test:
+        return True, None
+
+    auth_patterns = re.compile(
+        r"\b(?:proceed\s*[\(\[]?[yn/]+[\)\]]?|authorize\b|authorization\b|permission\b|"
+        r"confirm\s+execution\b|want\s+to\s+proceed)",
+        re.IGNORECASE,
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            is_input = isinstance(node.func, ast.Name) and node.func.id == "input"
+            if is_input and node.args:
+                arg0 = node.args[0]
+                prompt_txt = ""
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    prompt_txt = arg0.value
+                elif isinstance(arg0, ast.JoinedStr):
+                    for val in arg0.values:
+                        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            prompt_txt += val.value
+                if auth_patterns.search(prompt_txt):
+                    return False, (
+                        f"Authorization Leakage Error in '{file_path}': Child application code "
+                        f"prompts for operator authorization ({prompt_txt.strip()!r}).\n"
+                        "- Shell execution authorization is handled exclusively by YOK AI's CLI "
+                        "outside the child process.\n"
+                        "- Remove unrequested authorization or proceed prompts.\n"
+                        "- Child Python programs must prompt ONLY for application domain fields."
+                    )
+    return True, None
+
+
 def validate_python_artifact(
-    content: str, file_path: str = ""
+    content: str, file_path: str = "", allow_repair: bool = True
 ) -> tuple[bool, str, str | None, dict[str, Any]]:
     """Validate, sanitize, and verify a Python file artifact before writing to disk.
 
@@ -370,7 +455,20 @@ def validate_python_artifact(
 
     is_valid_syntax, syntax_err, meta, tree = validate_python_syntax(clean_content, file_path)
     if not is_valid_syntax:
-        return False, clean_content, syntax_err, meta
+        if allow_repair:
+            from yok_ai.agent.syntax_repair import attempt_deterministic_syntax_repair
+
+            repaired, rep_content, _ = attempt_deterministic_syntax_repair(
+                clean_content, file_path
+            )
+            if repaired:
+                is_valid_syntax, syntax_err, meta, tree = validate_python_syntax(
+                    rep_content, file_path
+                )
+                if is_valid_syntax:
+                    clean_content = rep_content
+        if not is_valid_syntax:
+            return False, clean_content, syntax_err, meta
 
     is_complete, placeholder_err = check_placeholder_implementation(clean_content, file_path, tree)
     if not is_complete:
@@ -398,6 +496,15 @@ def validate_python_artifact(
                 clean_content,
                 prod_err,
                 {"production_safety_error": True, "path": file_path},
+            )
+
+        ok_auth, auth_err = check_unrequested_authorization_prompts(tree, file_path)
+        if not ok_auth:
+            return (
+                False,
+                clean_content,
+                auth_err,
+                {"authorization_leakage_error": True, "path": file_path},
             )
 
         ok_test_safe, test_safe_err = check_test_file_safety(tree, file_path)

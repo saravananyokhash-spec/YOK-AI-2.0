@@ -1,12 +1,78 @@
 """Filesystem inspection and modification tools for autonomous coding agent."""
 
 import contextlib
+import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from yok_ai.tools.base import BaseTool, ToolContext, ToolResult
 from yok_ai.tools.sandbox import WorkspaceSecurityError, validate_workspace_path
+
+
+def _commit_source(target, content, encoding, expected):
+    """Serialize engine writers on the guarded sidecar and compare the inspected version."""
+    sidecar = target.with_suffix(target.suffix + ".tmp")
+    owned = False
+    try:
+        with sidecar.open("x", encoding=encoding) as handle:
+            owned = True
+            handle.write(content)
+        digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        if expected and (
+            not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != expected
+        ):
+            return ToolResult(
+                success=False,
+                error="Source changed since inspection",
+                metadata={"inspection_required": True},
+            )
+        sidecar.replace(target)
+        owned = False
+        return ToolResult(success=True, metadata={"committed_hash": digest})
+    except OSError as exc:
+        return ToolResult(success=False, error=f"Could not commit {target.name!r}: {exc}")
+    finally:
+        if owned:
+            with contextlib.suppress(OSError):
+                sidecar.unlink()
+
+
+def _javascript_error(path, source):
+    if Path(path).suffix.lower() not in {".js", ".mjs", ".cjs"}:
+        return None
+    node = shutil.which("node")
+    if not node:
+        return "JavaScript syntax verification unsupported: Node parser unavailable"
+    # Parse stdin in a clean directory. NODE_OPTIONS can preload executable code.
+    mode = "commonjs" if Path(path).suffix.lower() == ".cjs" else "module"
+    with tempfile.TemporaryDirectory() as cwd:
+        proc = subprocess.run(
+            [node, "--check", "--input-type=" + mode, "-"],
+            input=source.encode("utf-8"),
+            capture_output=True,
+            cwd=cwd,
+            env={
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
+            },
+            timeout=10,
+        )
+    if proc.returncode:
+        lines = proc.stderr.decode(errors="replace").splitlines()
+        return (
+            "JavaScript candidate rejected: "
+            + " ".join(line for line in lines if line.startswith(("[stdin]:", "SyntaxError:")))[
+                :400
+            ]
+        )
+    return None
+
 
 IGNORED_DIRECTORIES = {
     ".git",
@@ -16,6 +82,31 @@ IGNORED_DIRECTORIES = {
     ".pytest_cache",
     ".ruff_cache",
     "node_modules",
+}
+
+
+KNOWN_FILE_EXTENSIONS = {
+    ".py",
+    ".json",
+    ".txt",
+    ".md",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".ini",
+    ".cfg",
+    ".sh",
+    ".bat",
+    ".csv",
+    ".tsv",
+    ".html",
+    ".css",
+    ".js",
+    ".ts",
+    ".xml",
+    ".sql",
+    ".rst",
+    ".env",
 }
 
 
@@ -76,14 +167,15 @@ class ReadFileTool(BaseTool):
             return ToolResult(success=False, error=f"Path is not a regular file: {rel_path}")
 
         try:
-            content = target.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            try:
-                content = target.read_text(encoding="latin-1")
-            except Exception as exc:
-                return ToolResult(success=False, error=f"Failed to read file '{rel_path}': {exc}")
-        except Exception as exc:
+            raw = target.read_bytes()
+        except OSError as exc:
             return ToolResult(success=False, error=f"Error reading file '{rel_path}': {exc}")
+        digest = hashlib.sha256(raw).hexdigest()
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            content = raw.decode("latin-1")
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
 
         lines = content.splitlines(keepends=True)
         total_lines = len(lines)
@@ -99,7 +191,7 @@ class ReadFileTool(BaseTool):
                 return ToolResult(
                     success=True,
                     output=msg,
-                    metadata={"total_lines": total_lines},
+                    metadata={"read_hash": digest, "total_lines": total_lines},
                 )
             selected_lines = lines[s - 1 : e]
             formatted = "".join(
@@ -108,7 +200,12 @@ class ReadFileTool(BaseTool):
             return ToolResult(
                 success=True,
                 output=formatted,
-                metadata={"total_lines": total_lines, "start_line": s, "end_line": e},
+                metadata={
+                    "read_hash": digest,
+                    "total_lines": total_lines,
+                    "start_line": s,
+                    "end_line": e,
+                },
             )
 
         # Full file output with line numbering
@@ -116,7 +213,7 @@ class ReadFileTool(BaseTool):
         return ToolResult(
             success=True,
             output=formatted,
-            metadata={"total_lines": total_lines, "bytes": len(content)},
+            metadata={"read_hash": digest, "total_lines": total_lines, "bytes": len(content)},
         )
 
 
@@ -195,7 +292,7 @@ class WriteFileTool(BaseTool):
                 )
             if not content.strip() and target.is_file():
                 try:
-                    if target.read_text(encoding="utf-8", errors="replace").strip() == "":
+                    if target.read_text(encoding="utf-8-sig", errors="replace").strip() == "":
                         return ToolResult(
                             success=False,
                             error=(
@@ -222,45 +319,85 @@ class WriteFileTool(BaseTool):
 
         if target.exists():
             if target.is_dir():
-                return ToolResult(
-                    success=False,
-                    error=(
-                        f"Collision Error: Cannot write file to '{rel_path}' because a "
-                        f"directory already exists at that path."
-                    ),
-                    metadata={"path": str(rel_path), "is_directory": True},
+                try:
+                    entries = list(target.iterdir())
+                    is_empty = len(entries) == 0
+                except Exception:
+                    entries = [None]
+                    is_empty = False
+
+                agent_created_paths = context.extra.get("agent_created_paths") or set()
+                created_in_run = (
+                    str(rel_path) in agent_created_paths
+                    or target.as_posix() in agent_created_paths
+                    or target in agent_created_paths
                 )
+
+                if created_in_run and is_empty and overwrite:
+                    try:
+                        target.rmdir()
+                    except Exception as exc:
+                        return ToolResult(
+                            success=False,
+                            error=(
+                                f"Collision Error: Failed to remove empty agent-created "
+                                f"directory '{rel_path}': {exc}"
+                            ),
+                            metadata={
+                                "path": str(rel_path),
+                                "is_directory": True,
+                                "is_empty": True,
+                                "created_in_run": True,
+                            },
+                        )
+                else:
+                    reason = (
+                        "directory is nonempty"
+                        if not is_empty
+                        else "directory is pre-existing (not created in this run)"
+                    )
+                    return ToolResult(
+                        success=False,
+                        error=(
+                            f"Collision Error: Cannot write file to '{rel_path}' because a "
+                            f"directory already exists at that path ({reason})."
+                        ),
+                        metadata={
+                            "path": str(rel_path),
+                            "is_directory": True,
+                            "is_empty": is_empty,
+                            "created_in_run": created_in_run,
+                            "entry_count": len(entries),
+                        },
+                    )
             if not overwrite:
                 return ToolResult(
                     success=False,
                     error=f"File '{rel_path}' already exists and overwrite is set to false.",
                 )
 
+        syntax_error = _javascript_error(rel_path, content)
+        if syntax_error:
+            return ToolResult(success=False, error=syntax_error)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if (
-                target.parent != context.workspace.resolve()
-                and str(rel_path).endswith(".py")
-                and not target.parent.with_suffix(".py").exists()
-            ):
-                init_file = target.parent / "__init__.py"
-                if not init_file.exists():
-                    init_file.write_text("", encoding="utf-8")
-            temp_path = target.with_suffix(target.suffix + ".tmp")
-            temp_path.write_text(content, encoding="utf-8")
-            temp_path.replace(target)
-        except Exception as exc:
-            if "temp_path" in locals() and temp_path.exists():
-                with contextlib.suppress(Exception):
-                    temp_path.unlink()
-            return ToolResult(success=False, error=f"Failed to write file '{rel_path}': {exc}")
+        except OSError as exc:
+            return ToolResult(success=False, error=f"Could not create parent directory: {exc}")
+        commit = _commit_source(target, content, "utf-8", context.extra.get("inspected_hash"))
+        if not commit.success:
+            return commit
 
         byte_count = len(content.encode("utf-8"))
         line_count = len(content.splitlines())
         return ToolResult(
             success=True,
             output=f"Successfully wrote {byte_count} bytes ({line_count} lines) to '{rel_path}'.",
-            metadata={"bytes": byte_count, "lines": line_count, "path": str(rel_path)},
+            metadata={
+                **commit.metadata,
+                "bytes": byte_count,
+                "lines": line_count,
+                "path": str(rel_path),
+            },
         )
 
 
@@ -330,9 +467,12 @@ class EditFileTool(BaseTool):
             return ToolResult(
                 success=False,
                 error=(
-                    f"File does not exist: '{rel_path}'. Cannot edit a nonexistent file. "
-                    "Use 'write_file' to create it first."
+                    f"File Not Found Error: Cannot edit '{rel_path}' because it does not exist "
+                    "in the workspace (previous write_file failed or was rejected). "
+                    "You cannot use 'edit_file' on a nonexistent file. You MUST use 'write_file' "
+                    "to create the file with complete, corrected content."
                 ),
+                metadata={"path": str(rel_path), "file_missing": True, "target_not_found": False},
             )
         if file_path.is_dir():
             return ToolResult(
@@ -352,7 +492,7 @@ class EditFileTool(BaseTool):
             )
 
         try:
-            content = file_path.read_text(encoding="utf-8")
+            content = file_path.read_text(encoding="utf-8-sig")
         except Exception as exc:
             return ToolResult(success=False, error=f"Failed to read '{rel_path}': {exc}")
 
@@ -374,9 +514,22 @@ class EditFileTool(BaseTool):
                 success=False,
                 error=(
                     f"Target text occurs {occurrences} times in '{rel_path}'. "
-                    "Provide more surrounding context to disambiguate, or set replace_all=true."
+                    "Read the source and include unique surrounding function/block context. "
+                    "Do not use replace_all unless every occurrence must change."
                 ),
+                metadata={"ambiguous_target": True},
             )
+
+        if replace_all and occurrences > 1 and file_path.suffix == ".py":
+            from yok_ai.agent.interactive import is_edit_across_branches
+
+            is_cross, cross_reason = is_edit_across_branches(content, target_str)
+            if is_cross:
+                return ToolResult(
+                    success=False,
+                    error=f"Safe Editing Error: {cross_reason}",
+                    metadata={"path": str(rel_path), "cross_branch_violation": True},
+                )
 
         if replace_all:
             new_content = content.replace(target_str, replacement_str)
@@ -385,29 +538,38 @@ class EditFileTool(BaseTool):
             new_content = content.replace(target_str, replacement_str, 1)
             replacements_made = 1
 
-        # Validate and sanitize Python source artifacts
+        # Validate and sanitize Python source artifacts (exact edits must not silently repair)
         from yok_ai.agent.validation import validate_python_artifact
 
         is_valid, new_content, val_err, val_meta = validate_python_artifact(
-            new_content, str(rel_path)
+            new_content, str(rel_path), allow_repair=False
         )
         if not is_valid:
             return ToolResult(success=False, error=val_err, metadata=val_meta)
 
+        syntax_error = _javascript_error(rel_path, new_content)
+        if syntax_error:
+            return ToolResult(success=False, error=syntax_error)
         try:
-            temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-            temp_path.write_text(new_content, encoding="utf-8")
-            temp_path.replace(file_path)
-        except Exception as exc:
-            if "temp_path" in locals() and temp_path.exists():
-                with contextlib.suppress(Exception):
-                    temp_path.unlink()
-            return ToolResult(success=False, error=f"Failed to write edits to '{rel_path}': {exc}")
+            encoding = (
+                "utf-8-sig" if file_path.read_bytes().startswith(b"\xef\xbb\xbf") else "utf-8"
+            )
+        except OSError as exc:
+            return ToolResult(success=False, error=f"Failed to inspect {rel_path!r}: {exc}")
+        commit = _commit_source(
+            file_path, new_content, encoding, context.extra.get("inspected_hash")
+        )
+        if not commit.success:
+            return commit
 
         return ToolResult(
             success=True,
             output=f"Successfully replaced {replacements_made} occurrence(s) in '{rel_path}'.",
-            metadata={"replacements": replacements_made, "path": str(rel_path)},
+            metadata={
+                **commit.metadata,
+                "replacements": replacements_made,
+                "path": str(rel_path),
+            },
         )
 
 
@@ -511,7 +673,8 @@ class CreateDirectoryTool(BaseTool):
     def description(self) -> str:
         return (
             "Create a directory inside the workspace. "
-            "Supports creating parent directories and handling existing directories."
+            "NEVER call this tool for files or Python scripts (e.g. paths ending in '.py'); "
+            "use 'write_file' to create files, which creates parent directories automatically."
         )
 
     @property
@@ -563,6 +726,40 @@ class CreateDirectoryTool(BaseTool):
         except WorkspaceSecurityError as exc:
             return ToolResult(success=False, error=str(exc))
 
+        if target.exists() and not target.is_dir():
+            return ToolResult(
+                success=False,
+                error=f"Cannot create directory: path already exists as a file: {rel_path}",
+                metadata={"path": str(rel_path), "is_file_collision": True},
+            )
+
+        # Intent Recognition: Reject creating directories for intended file paths
+        if target.suffix.lower() in KNOWN_FILE_EXTENSIONS:
+            parent_p = Path(rel_path).parent.as_posix()
+            parent_hint = f"'{parent_p}'" if parent_p != "." else "the parent directory"
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Intent Error: Cannot create directory '{rel_path}'. The path has a file "
+                    f"extension ('{target.suffix}'), indicating it is intended to be a file. "
+                    f"Use 'write_file' to create files; 'write_file' creates parent directories "
+                    f"automatically. If you need a parent directory, pass {parent_hint} to "
+                    "'create_directory'."
+                ),
+                metadata={"path": str(rel_path), "is_file_intent": True},
+            )
+
+        req_files = context.extra.get("required_files") or []
+        if str(rel_path) in req_files or Path(rel_path).name in {Path(rf).name for rf in req_files}:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Intent Error: Cannot create directory '{rel_path}' because '{rel_path}' is "
+                    "specified as a required file in task requirements. Use 'write_file' instead."
+                ),
+                metadata={"path": str(rel_path), "is_file_intent": True},
+            )
+
         # Reject collision with existing regular files or conflicting module names
         if target.with_suffix(".py").is_file():
             conflicting_rel = target.with_suffix(".py").relative_to(context.workspace).as_posix()
@@ -576,17 +773,11 @@ class CreateDirectoryTool(BaseTool):
                 metadata={"path": str(rel_path), "conflicting_module": conflicting_rel},
             )
 
-        if target.exists():
-            if not target.is_dir():
-                return ToolResult(
-                    success=False,
-                    error=f"Cannot create directory: path already exists as a file: {rel_path}",
-                )
-            if not exist_ok:
-                return ToolResult(
-                    success=False,
-                    error=f"Directory already exists and exist_ok is False: {rel_path}",
-                )
+        if target.exists() and not exist_ok:
+            return ToolResult(
+                success=False,
+                error=f"Directory already exists and exist_ok is False: {rel_path}",
+            )
 
         try:
             target.mkdir(parents=parents, exist_ok=exist_ok)
@@ -726,7 +917,7 @@ class SearchFilesTool(BaseTool):
 
         for file_path in sorted(files_to_search):
             try:
-                content = file_path.read_text(encoding="utf-8")
+                content = file_path.read_text(encoding="utf-8-sig")
             except (UnicodeDecodeError, OSError):
                 continue
 

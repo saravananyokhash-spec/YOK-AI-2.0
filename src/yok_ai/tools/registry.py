@@ -13,6 +13,7 @@ from jsonschema.exceptions import (
     ValidationError as JSONSchemaValidationError,
 )
 
+from yok_ai.execution_control import active_execution
 from yok_ai.llm.schemas import ToolDefinition
 from yok_ai.tools.base import BaseTool, CommandAuthorizer, ToolContext, ToolResult
 from yok_ai.tools.filesystem import (
@@ -158,6 +159,10 @@ class ToolRegistry:
                     },
                 )
 
+        control = active_execution.get()
+        if control is not None:
+            context = control.prepare_tool(tool, context)
+
         start_time = time.perf_counter()
         logger.info("Executing tool '%s'", name, extra={"tool": name, "arguments": arguments})
 
@@ -171,6 +176,9 @@ class ToolRegistry:
                 error=f"Internal error executing tool '{name}': {exc}",
                 metadata={"duration_seconds": round(duration, 4)},
             )
+
+        if control is not None:
+            control.check()
 
         duration = time.perf_counter() - start_time
         result.metadata["duration_seconds"] = round(duration, 4)

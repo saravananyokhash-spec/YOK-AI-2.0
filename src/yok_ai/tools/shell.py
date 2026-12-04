@@ -1,6 +1,7 @@
 """Shell command execution tool with safety controls, authorization, and process management."""
 
 import contextlib
+import io
 import logging
 import os
 import re
@@ -8,6 +9,9 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, StrEnum
+from pathlib import Path
 from typing import Any
 
 import click
@@ -55,29 +59,338 @@ class CallbackAuthorizer:
         return bool(self._callback(command, context))
 
 
+class AuthorizationState(StrEnum):
+    """Explicit states of the command execution authorization state machine."""
+
+    # Preserve the public string representation of the former str/Enum class.
+    __str__ = Enum.__str__
+
+    AUTHORIZED = "AUTHORIZED"
+    AUTHORIZATION_REQUIRED = "AUTHORIZATION_REQUIRED"
+    OPERATOR_DENIED = "OPERATOR_DENIED"
+    INPUT_UNAVAILABLE = "INPUT_UNAVAILABLE"
+
+
+@dataclass
+class AuthorizationDecision:
+    """Structured decision returned by an authorization broker."""
+
+    state: AuthorizationState
+    command: str
+    workspace: Path | str
+    source: str  # "stdin", "environment", "allowlist", "operator", "policy", "none"
+    rejection_reason: str | None = None
+    prompt_displayed: bool = False
+
+    @property
+    def authorized(self) -> bool:
+        return self.state == AuthorizationState.AUTHORIZED
+
+    @property
+    def input_available(self) -> bool:
+        return self.state in (AuthorizationState.AUTHORIZED, AuthorizationState.OPERATOR_DENIED)
+
+    @property
+    def input_source(self) -> str:
+        return self.source
+
+
+class AuthorizationStatus(tuple):
+    """Backward-compatible tuple (is_authorized, input_available) with input_source metadata."""
+
+    def __new__(
+        cls,
+        is_authorized: bool,
+        input_available: bool,
+        input_source: str = "none",
+        state: AuthorizationState = AuthorizationState.AUTHORIZATION_REQUIRED,
+    ) -> "AuthorizationStatus":
+        instance = super().__new__(cls, (bool(is_authorized), bool(input_available)))
+        instance.is_authorized = bool(is_authorized)
+        instance.input_available = bool(input_available)
+        instance.input_source = input_source
+        instance.state = state
+        return instance
+
+    def __repr__(self) -> str:
+        return (
+            f"AuthorizationStatus(is_authorized={self.is_authorized}, "
+            f"input_available={self.input_available}, input_source={self.input_source!r}, "
+            f"state={self.state.value!r})"
+        )
+
+
+class CLIAuthorizationBroker:
+    """CLI-owned broker managing interactive authorization and terminal prompts.
+
+    Security Boundaries:
+    - Default-Deny: Commands are denied unless explicitly authorized by policy or operator.
+    - CLI Ownership: Low-level tools defer authorization decisions to the top-level CLI,
+      avoiding unexpected terminal I/O from deep within the execution loop.
+    - Safe Fail-Closed: When noninteractive (EOFError, closed stdin, headless), cleanly fails
+      closed without hanging, busy-waiting, or retrying.
+    - Deterministic Testability: Accepts an optional `input_handler` callable for headless
+      or unit test injection without monkeypatching OS handles.
+    """
+
+    def __init__(
+        self,
+        input_handler: Callable[[str], str] | None = None,
+    ) -> None:
+        self._input_handler = input_handler
+
+    def request_authorization(
+        self,
+        command: str,
+        workspace: Path | str,
+        execution_mode: str = "captured",
+        stdin_payload: str | None = None,
+    ) -> AuthorizationDecision:
+        """Evaluate authorization policy or defer to top-level CLI."""
+        # 1. Environment policy check (opt-in override for automated pipelines)
+        if os.environ.get("YOK_SHELL_APPROVE") == "1":
+            return AuthorizationDecision(
+                state=AuthorizationState.AUTHORIZED,
+                command=command,
+                workspace=workspace,
+                source="environment",
+                prompt_displayed=False,
+            )
+
+        # Build prompt banner with execution mode and stdin preview
+        prompt_lines = [
+            "",
+            "[SECURITY APPROVAL REQUIRED]",
+            f"Workspace: {workspace}",
+            f"Command:   {command}",
+            f"Mode:      {execution_mode}",
+        ]
+        if stdin_payload:
+            preview = stdin_payload[:80].replace("\r", "").replace("\n", "\\n")
+            if len(stdin_payload) > 80:
+                preview += "..."
+            prompt_lines.append(f"Stdin:     Supplied ({len(stdin_payload)} chars): '{preview}'")
+        else:
+            prompt_lines.append("Stdin:     None")
+        prompt_lines.append("Authorize execution? [y/N]: ")
+        prompt_banner = "\n".join(prompt_lines)
+
+        # 2. If a deterministic test handler was injected, use it
+        if self._input_handler is not None:
+            try:
+                response = self._input_handler(prompt_banner)
+                cleaned = (response or "").strip().lower()
+                if cleaned in ("y", "yes"):
+                    return AuthorizationDecision(
+                        state=AuthorizationState.AUTHORIZED,
+                        command=command,
+                        workspace=workspace,
+                        source="stdin",
+                        prompt_displayed=True,
+                    )
+                elif cleaned in ("n", "no"):
+                    return AuthorizationDecision(
+                        state=AuthorizationState.OPERATOR_DENIED,
+                        command=command,
+                        workspace=workspace,
+                        source="stdin",
+                        rejection_reason="User denied execution at interactive prompt.",
+                        prompt_displayed=True,
+                    )
+                else:
+                    return AuthorizationDecision(
+                        state=AuthorizationState.INPUT_UNAVAILABLE,
+                        command=command,
+                        workspace=workspace,
+                        source="none",
+                        rejection_reason="No explicit response received.",
+                        prompt_displayed=True,
+                    )
+            except (EOFError, click.exceptions.Abort):
+                return AuthorizationDecision(
+                    state=AuthorizationState.INPUT_UNAVAILABLE,
+                    command=command,
+                    workspace=workspace,
+                    source="none",
+                    rejection_reason="Noninteractive test stream reached EOF.",
+                    prompt_displayed=False,
+                )
+            except KeyboardInterrupt:
+                return AuthorizationDecision(
+                    state=AuthorizationState.INPUT_UNAVAILABLE,
+                    command=command,
+                    workspace=workspace,
+                    source="none",
+                    rejection_reason="User canceled authorization prompt via interrupt.",
+                    prompt_displayed=False,
+                )
+            except Exception as exc:
+                logger.debug("Authorization broker input failed: %s", exc)
+                return AuthorizationDecision(
+                    state=AuthorizationState.INPUT_UNAVAILABLE,
+                    command=command,
+                    workspace=workspace,
+                    source="none",
+                    rejection_reason=f"Terminal interaction failed: {exc}",
+                    prompt_displayed=False,
+                )
+
+        # 3. In test environments where sys.stdin is an io.StringIO, read line
+        if isinstance(sys.stdin, io.StringIO):
+            line = sys.stdin.readline()
+            cleaned = (line or "").strip().lower()
+            if cleaned in ("y", "yes"):
+                return AuthorizationDecision(
+                    state=AuthorizationState.AUTHORIZED,
+                    command=command,
+                    workspace=workspace,
+                    source="stdin",
+                    prompt_displayed=True,
+                )
+            elif cleaned in ("n", "no"):
+                return AuthorizationDecision(
+                    state=AuthorizationState.OPERATOR_DENIED,
+                    command=command,
+                    workspace=workspace,
+                    source="stdin",
+                    rejection_reason="User denied execution at interactive prompt.",
+                    prompt_displayed=True,
+                )
+            else:
+                return AuthorizationDecision(
+                    state=AuthorizationState.INPUT_UNAVAILABLE,
+                    command=command,
+                    workspace=workspace,
+                    source="none",
+                    rejection_reason="No explicit response in StringIO stream.",
+                    prompt_displayed=True,
+                )
+
+        # 4. Default: Shell tool does NOT prompt inside execution loop.
+        # Defers authorization to top-level CLI handoff.
+        return AuthorizationDecision(
+            state=AuthorizationState.AUTHORIZATION_REQUIRED,
+            command=command,
+            workspace=workspace,
+            source="policy",
+            rejection_reason="Authorization required from top-level CLI.",
+            prompt_displayed=False,
+        )
+
+
+class ScopedCommandAuthorizer:
+    """One-time authorization decision scoped strictly to an exact command and workspace.
+
+    Security Boundaries:
+    - Scoped: Only approves the exact command string within the exact workspace path.
+    - Mode Enforcement: Enforces approved execution_mode ('captured' vs 'interactive').
+    - Stdin Enforcement: Enforces approved stdin payload, preventing altered stdin execution.
+    - One-Time: Consumes the authorization token on first execution, preventing reuse.
+    - Non-Transferable: Cannot be used for any other command, directory traversal, or mutation.
+    """
+
+    def __init__(
+        self,
+        command: str,
+        workspace: Path | str,
+        execution_mode: str = "captured",
+        stdin_payload: str | None = None,
+    ) -> None:
+        self.target_command = command.strip()
+        self.target_workspace = Path(workspace).resolve()
+        self.target_execution_mode = (execution_mode or "captured").strip().lower()
+        self.target_stdin_payload = stdin_payload
+        self._consumed = False
+
+    def is_authorized(
+        self,
+        command: str,
+        context: ToolContext,
+        execution_mode: str = "captured",
+        stdin_payload: str | None = None,
+    ) -> bool:
+        if self._consumed:
+            logger.warning("ScopedCommandAuthorizer: token already consumed for '%s'", command)
+            return False
+
+        cmd_clean = command.strip()
+        ws_resolved = Path(context.workspace).resolve()
+        exec_mode_clean = (execution_mode or "captured").strip().lower()
+
+        if cmd_clean != self.target_command or ws_resolved != self.target_workspace:
+            logger.warning(
+                "ScopedCommandAuthorizer mismatch: expected ('%s', '%s'), got ('%s', '%s')",
+                self.target_command,
+                self.target_workspace,
+                cmd_clean,
+                ws_resolved,
+            )
+            return False
+
+        if exec_mode_clean != self.target_execution_mode:
+            logger.warning(
+                "ScopedCommandAuthorizer mode mismatch: expected '%s', got '%s'",
+                self.target_execution_mode,
+                exec_mode_clean,
+            )
+            return False
+
+        if self.target_stdin_payload != stdin_payload:
+            logger.warning(
+                "ScopedCommandAuthorizer stdin payload mismatch: expected %r, got %r",
+                self.target_stdin_payload,
+                stdin_payload,
+            )
+            return False
+
+        self._consumed = True
+        logger.info(
+            "ScopedCommandAuthorizer: authorized one-time execution of '%s' (mode=%s)",
+            cmd_clean,
+            exec_mode_clean,
+        )
+        return True
+
+
 class InteractiveAuthorizer:
-    """Authorizer prompting an interactive human operator for confirmation."""
+    """Authorizer prompting an interactive human operator for confirmation via CLI broker.
+
+    Security Boundaries and Design:
+    - Default-Deny: Commands are denied unless explicitly authorized by the human operator.
+    - CLI Ownership: Delegates terminal interaction entirely to the CLIAuthorizationBroker.
+    - Safe Fail-Closed: If interactive terminal input is unavailable (headless, CI, EOF),
+      fails closed safely and returns structured status without hanging or crashing.
+    - Never silently approves any command.
+    """
+
+    def __init__(self, broker: CLIAuthorizationBroker | None = None) -> None:
+        self.broker = broker or CLIAuthorizationBroker()
 
     def is_authorized(self, command: str, context: ToolContext) -> bool:
-        prompt_msg = (
-            f"\n[SECURITY APPROVAL REQUIRED]\n"
-            f"Workspace: {context.workspace}\n"
-            f"Command:   {command}\n"
-            f"Authorize execution?"
-        )
-        if os.environ.get("YOK_SHELL_APPROVE") == "1":
-            click.echo(prompt_msg)
-            click.secho(
-                "Execution approved via YOK_SHELL_APPROVE environment policy.",
-                fg="green",
-            )
-            return True
+        """Check if command execution is approved by the human operator."""
+        status = self.check_authorization_with_status(command, context)
+        return status.is_authorized
 
-        try:
-            return click.confirm(prompt_msg, default=False)
-        except Exception:
-            # If interactive input is unavailable (e.g. non-TTY), fail closed
-            return False
+    def check_authorization_with_status(
+        self,
+        command: str,
+        context: ToolContext,
+        execution_mode: str = "captured",
+        stdin_payload: str | None = None,
+    ) -> AuthorizationStatus:
+        """Check authorization returning AuthorizationStatus(is_approved, is_input_available)."""
+        decision = self.broker.request_authorization(
+            command=command,
+            workspace=context.workspace,
+            execution_mode=execution_mode,
+            stdin_payload=stdin_payload,
+        )
+        return AuthorizationStatus(
+            is_authorized=decision.authorized,
+            input_available=decision.input_available,
+            input_source=decision.source,
+            state=decision.state,
+        )
 
 
 class SafeTestCommandAuthorizer:
@@ -317,13 +630,17 @@ class RunShellCommandTool(BaseTool):
                     "type": "string",
                     "description": "Shell command line to execute.",
                 },
-                "timeout": {
+                "timeout_seconds": {
                     "type": "number",
                     "description": (
                         "Maximum execution time in seconds (default: 30.0, maximum: 300.0)."
                     ),
                     "default": 30.0,
                     "maximum": 300.0,
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Alias for timeout_seconds.",
                 },
                 "working_directory": {
                     "type": "string",
@@ -332,27 +649,128 @@ class RunShellCommandTool(BaseTool):
                         "(e.g., 'task_manager'). Defaults to workspace root."
                     ),
                 },
+                "execution_mode": {
+                    "type": "string",
+                    "enum": ["captured", "interactive"],
+                    "description": (
+                        "Execution mode: 'captured' (default, captures stdout/stderr, supports "
+                        "stdin_data) or 'interactive' (connects to console streams)."
+                    ),
+                    "default": "captured",
+                },
+                "stdin_data": {
+                    "type": "string",
+                    "description": (
+                        "Optional standard input text to supply to process stdin. "
+                        "Used for interactive CLI applications that read from input()."
+                    ),
+                },
+                "stdin": {
+                    "type": "string",
+                    "description": "Alias for stdin_data text to supply to process stdin.",
+                },
+                "input": {
+                    "type": "string",
+                    "description": "Alias for stdin_data text to supply to process stdin.",
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
         }
 
-    def _check_authorization(self, command: str, context: ToolContext) -> bool:
-        """Determine authorization via context or tool authorizer, defaulting to False."""
+    def _check_authorization_detailed(
+        self,
+        command: str,
+        context: ToolContext,
+        execution_mode: str = "captured",
+        stdin_payload: str | None = None,
+    ) -> AuthorizationStatus:
+        """Determine authorization, input availability, and source via authorizer.
+
+        Returns:
+            AuthorizationStatus(is_authorized, input_available, input_source)
+        """
         # 1. Check context authorizer first
         if context.authorizer is not None:
+            if isinstance(context.authorizer, ScopedCommandAuthorizer):
+                approved = bool(
+                    context.authorizer.is_authorized(
+                        command,
+                        context,
+                        execution_mode=execution_mode,
+                        stdin_payload=stdin_payload,
+                    )
+                )
+                return AuthorizationStatus(approved, True, "operator" if approved else "policy")
+            if isinstance(context.authorizer, SafeTestCommandAuthorizer):
+                approved = bool(context.authorizer.is_authorized(command, context))
+                return AuthorizationStatus(approved, True, "allowlist" if approved else "policy")
+            if isinstance(context.authorizer, AllowAllAuthorizer):
+                return AuthorizationStatus(True, True, "allowlist")
+            if isinstance(context.authorizer, InteractiveAuthorizer):
+                res = context.authorizer.check_authorization_with_status(
+                    command,
+                    context,
+                    execution_mode=execution_mode,
+                    stdin_payload=stdin_payload,
+                )
+                if isinstance(res, AuthorizationStatus):
+                    return res
+                if isinstance(res, tuple) and len(res) == 2:
+                    return AuthorizationStatus(res[0], res[1], "stdin" if res[1] else "policy")
+                return AuthorizationStatus(bool(res), True, "stdin")
             if callable(context.authorizer):
-                return bool(context.authorizer(command, context))
-            return bool(context.authorizer.is_authorized(command, context))
+                approved = bool(context.authorizer(command, context))
+                return AuthorizationStatus(approved, True, "callback" if approved else "policy")
+            if hasattr(context.authorizer, "is_authorized"):
+                approved = bool(context.authorizer.is_authorized(command, context))
+                return AuthorizationStatus(approved, True, "authorizer" if approved else "policy")
+            return AuthorizationStatus(False, False, "policy")
 
         # 2. Check tool-level authorizer
         if self._authorizer is not None:
+            if isinstance(self._authorizer, ScopedCommandAuthorizer):
+                approved = bool(
+                    self._authorizer.is_authorized(
+                        command,
+                        context,
+                        execution_mode=execution_mode,
+                        stdin_payload=stdin_payload,
+                    )
+                )
+                return AuthorizationStatus(approved, True, "operator" if approved else "policy")
+            if isinstance(self._authorizer, SafeTestCommandAuthorizer):
+                approved = bool(self._authorizer.is_authorized(command, context))
+                return AuthorizationStatus(approved, True, "allowlist" if approved else "policy")
+            if isinstance(self._authorizer, AllowAllAuthorizer):
+                return AuthorizationStatus(True, True, "allowlist")
+            if isinstance(self._authorizer, InteractiveAuthorizer):
+                res = self._authorizer.check_authorization_with_status(
+                    command,
+                    context,
+                    execution_mode=execution_mode,
+                    stdin_payload=stdin_payload,
+                )
+                if isinstance(res, AuthorizationStatus):
+                    return res
+                if isinstance(res, tuple) and len(res) == 2:
+                    return AuthorizationStatus(res[0], res[1], "stdin" if res[1] else "policy")
+                return AuthorizationStatus(bool(res), True, "stdin")
             if callable(self._authorizer):
-                return bool(self._authorizer(command, context))
-            return bool(self._authorizer.is_authorized(command, context))
+                approved = bool(self._authorizer(command, context))
+                return AuthorizationStatus(approved, True, "callback" if approved else "policy")
+            if hasattr(self._authorizer, "is_authorized"):
+                approved = bool(self._authorizer.is_authorized(command, context))
+                return AuthorizationStatus(approved, True, "authorizer" if approved else "policy")
+            return AuthorizationStatus(False, False, "policy")
 
         # 3. Denied by default
-        return False
+        return AuthorizationStatus(False, False, "policy")
+
+    def _check_authorization(self, command: str, context: ToolContext) -> bool:
+        """Determine authorization via context or tool authorizer, defaulting to False."""
+        auth_status = self._check_authorization_detailed(command, context)
+        return auth_status.is_authorized
 
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         command = arguments.get("command")
@@ -361,6 +779,32 @@ class RunShellCommandTool(BaseTool):
 
         cmd_str = str(command).strip()
         cmd_lower = cmd_str.lower()
+
+        # Parse execution mode ('captured' by default, or 'interactive')
+        raw_mode = arguments.get("execution_mode") or "captured"
+        execution_mode = str(raw_mode).strip().lower()
+        if execution_mode not in ("captured", "interactive"):
+            execution_mode = "captured"
+
+        # Parse timeout (support timeout_seconds or timeout alias)
+        timeout_arg = arguments.get("timeout_seconds")
+        if timeout_arg is None:
+            timeout_arg = arguments.get("timeout")
+        timeout = min(
+            300.0,
+            max(1.0, float(timeout_arg if timeout_arg is not None else context.timeout)),
+        )
+
+        # Parse stdin payload (support stdin_data, stdin, input aliases)
+        stdin_val = arguments.get("stdin_data")
+        if stdin_val is None:
+            stdin_val = arguments.get("stdin")
+        if stdin_val is None:
+            stdin_val = arguments.get("input")
+        stdin_str: str | None = str(stdin_val) if stdin_val is not None else None
+        if execution_mode == "interactive":
+            # Interactive execution connects to terminal streams; do not supply stdin
+            stdin_str = None
 
         # Sanity check against blatant sabotage sequences (defense-in-depth, not sandbox)
         for blocked in BLOCKED_COMMAND_SUBSTRINGS:
@@ -375,8 +819,40 @@ class RunShellCommandTool(BaseTool):
                 )
 
         # Enforce centralized authorization: DENIED BY DEFAULT
-        if not self._check_authorization(cmd_str, context):
-            logger.warning("Shell execution denied by authorization policy: '%s'", cmd_str)
+        auth_status = self._check_authorization_detailed(
+            cmd_str,
+            context,
+            execution_mode=execution_mode,
+            stdin_payload=stdin_str,
+        )
+        is_authorized = auth_status.is_authorized
+        input_available = auth_status.input_available
+        if not is_authorized:
+            if auth_status.state == AuthorizationState.AUTHORIZATION_REQUIRED:
+                logger.info("Shell execution authorization required for '%s'", cmd_str)
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Authorization Required: Security Error: Shell command execution denied "
+                        f"for '{cmd_str}'. Requires operator approval."
+                    ),
+                    metadata={
+                        "command": cmd_str,
+                        "execution_mode": execution_mode,
+                        "stdin_supplied": stdin_str is not None,
+                        "authorized": False,
+                        "authorization_required": True,
+                        "authorization_state": AuthorizationState.AUTHORIZATION_REQUIRED.value,
+                        "input_source": auth_status.input_source,
+                        "input_unavailable": not input_available,
+                    },
+                )
+
+            logger.warning(
+                "Shell execution denied by authorization policy: '%s' (source: %s)",
+                cmd_str,
+                auth_status.input_source,
+            )
             escape_guidance = ""
             if ".." in cmd_str or "\\\\" in cmd_str or "//" in cmd_str:
                 escape_guidance = (
@@ -385,13 +861,28 @@ class RunShellCommandTool(BaseTool):
                     "How to fix: Use relative paths inside workspace "
                     "(e.g. 'pytest task_manager/test_main.py')."
                 )
+            error_reason = (
+                f"Security Error: Shell command execution denied for '{cmd_str}'. "
+                f"Explicit authorization is required.{escape_guidance}"
+            )
+            if not input_available:
+                error_reason = (
+                    f"Security Error: Shell execution authorization required for '{cmd_str}', "
+                    "but interactive user input is unavailable in the current terminal session."
+                )
             return ToolResult(
                 success=False,
-                error=(
-                    f"Security Error: Shell command execution denied for '{cmd_str}'. "
-                    f"Explicit authorization is required.{escape_guidance}"
-                ),
-                metadata={"command": cmd_str, "authorized": False},
+                error=error_reason,
+                metadata={
+                    "command": cmd_str,
+                    "execution_mode": execution_mode,
+                    "stdin_supplied": stdin_str is not None,
+                    "authorized": False,
+                    "authorization_required": True,
+                    "authorization_state": auth_status.state.value,
+                    "input_unavailable": not input_available,
+                    "input_source": auth_status.input_source,
+                },
             )
 
         # Validate working directory if requested (Requirement 5)
@@ -430,18 +921,102 @@ class RunShellCommandTool(BaseTool):
                     },
                 )
 
-        timeout = min(300.0, max(1.0, float(arguments.get("timeout", context.timeout))))
-
-        sub_env = os.environ.copy()
+        custom_env = (
+            context.extra.get("subprocess_env") if isinstance(context.extra, dict) else None
+        )
+        if isinstance(custom_env, dict):
+            sub_env = {str(k): str(v) for k, v in custom_env.items()}
+        else:
+            sub_env = os.environ.copy()
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
         sub_env["PYTHONUNBUFFERED"] = "1"
 
+        if execution_mode == "interactive":
+            is_tty = bool(sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+            if not is_tty:
+                return ToolResult(
+                    success=False,
+                    error=(
+                        f"Interactive Execution Error: Command '{cmd_str}' requested interactive "
+                        "mode, but no interactive terminal (TTY) is attached to the session. "
+                        "Do NOT edit source code. To verify interactive programs in headless/"
+                        "non-TTY sessions, use execution_mode='captured' and pass inputs via "
+                        "'stdin_data' (e.g. stdin_data='0\\nC\\n')."
+                    ),
+                    metadata={
+                        "command": cmd_str,
+                        "execution_mode": "interactive",
+                        "authorized": True,
+                        "input_unavailable": True,
+                    },
+                )
+            from yok_ai.execution_control import active_execution
+            if active_execution.get() is not None:
+                raise PermissionError("Interactive shell is unsupported in controlled workflows")
+            try:
+                proc = subprocess.run(
+                    cmd_str,
+                    shell=True,
+                    cwd=str(effective_cwd),
+                    env=sub_env,
+                    timeout=timeout,
+                )
+                exit_code = proc.returncode
+                return ToolResult(
+                    success=(exit_code == 0),
+                    output=(
+                        f"Interactive command '{cmd_str}' completed with return code {exit_code}."
+                    ),
+                    error=(
+                        None
+                        if exit_code == 0
+                        else f"Interactive command '{cmd_str}' failed with exit code {exit_code}."
+                    ),
+                    metadata={
+                        "command": cmd_str,
+                        "execution_mode": "interactive",
+                        "exit_code": exit_code,
+                        "authorized": True,
+                        "stdin_supplied": False,
+                        "input_source": auth_status.input_source,
+                    },
+                )
+            except subprocess.TimeoutExpired:
+                return ToolResult(
+                    success=False,
+                    error=f"Command timed out after {timeout} seconds: '{cmd_str}'",
+                    metadata={
+                        "timeout": timeout,
+                        "command": cmd_str,
+                        "timed_out": True,
+                        "authorized": True,
+                        "execution_mode": "interactive",
+                    },
+                )
+            except Exception as exc:
+                return ToolResult(
+                    success=False,
+                    error=f"Interactive execution failed for '{cmd_str}': {exc}",
+                    metadata={
+                        "command": cmd_str,
+                        "authorized": True,
+                        "execution_mode": "interactive",
+                    },
+                )
+
+        from yok_ai.execution_control import active_execution
+        control = active_execution.get()
+        if control is not None:
+            control.check()
+            timeout = min(timeout, context.timeout,
+                          control.remaining_task_time(control.task, control.task_start_time))
         try:
             process = subprocess.Popen(
                 cmd_str,
                 shell=True,
                 cwd=str(effective_cwd),
                 env=sub_env,
+                stdin=subprocess.PIPE if stdin_str is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -456,7 +1031,11 @@ class RunShellCommandTool(BaseTool):
             )
 
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            stdout, stderr = (
+                process.communicate(input=stdin_str, timeout=timeout)
+                if stdin_str is not None
+                else process.communicate(timeout=timeout)
+            )
         except subprocess.TimeoutExpired:
             _terminate_process_tree(process.pid)
             with contextlib.suppress(Exception):
@@ -492,7 +1071,10 @@ class RunShellCommandTool(BaseTool):
         if len(stderr) > max_stream_len:
             stderr = stderr[:max_stream_len] + "\n... [STDERR truncated to bounded size]"
 
-        output_parts: list[str] = [f"Command: {cmd_str}", f"Exit code: {exit_code}"]
+        output_parts: list[str] = [f"Command: {cmd_str}"]
+        if stdin_str is not None:
+            output_parts.append(f"STDIN:\n{stdin_str.strip()}")
+        output_parts.append(f"Exit code: {exit_code}")
         if stdout.strip():
             output_parts.append(f"STDOUT:\n{stdout.strip()}")
         if stderr.strip():
@@ -610,8 +1192,12 @@ class RunShellCommandTool(BaseTool):
             metadata={
                 "exit_code": exit_code,
                 "command": cmd_str,
+                "execution_mode": execution_mode,
+                "stdin": stdin_str,
+                "stdin_supplied": stdin_str is not None,
                 "has_stdout": bool(stdout.strip()),
                 "has_stderr": bool(stderr.strip()),
                 "authorized": True,
+                "input_source": auth_status.input_source,
             },
         )

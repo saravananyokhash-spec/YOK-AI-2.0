@@ -3,8 +3,10 @@
 import ast
 import contextlib
 import hashlib
+import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 from collections.abc import Callable
@@ -26,12 +28,22 @@ from yok_ai.agent.results import (
 )
 from yok_ai.agent.state import AgentState
 from yok_ai.llm.client import LLMClient
-from yok_ai.llm.exceptions import LLMConnectionError, LLMError, LLMTimeoutError
+from yok_ai.llm.exceptions import LLMError, MalformedResponseError, TokenExhaustionError
 from yok_ai.llm.schemas import ChatRequest
 from yok_ai.tools.base import CommandAuthorizer, ToolContext, ToolResult
 from yok_ai.tools.registry import ToolRegistry
 
 logger = logging.getLogger("yok_ai.agent.controller")
+
+IGNORE_WORKSPACE_DIRS: set[str] = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".yok_ai",
+}
 
 
 def _hash_file(path: Path) -> str:
@@ -53,9 +65,8 @@ def _get_workspace_snapshot(workspace: Path) -> dict[str, str]:
     snapshot: dict[str, str] = {}
     if not workspace.is_dir():
         return snapshot
-    ignore_dirs = {".git", "__pycache__", ".pytest_cache", ".venv", "venv", ".mypy_cache"}
     for root, dirs, files in os.walk(workspace):
-        dirs[:] = [d for d in dirs if d not in ignore_dirs]
+        dirs[:] = [d for d in dirs if d not in IGNORE_WORKSPACE_DIRS]
         for f in files:
             full_path = Path(root) / f
             try:
@@ -90,6 +101,39 @@ def is_test_command(command: str) -> bool:
                 if mod in ("pytest", "unittest"):
                     return True
     return False
+
+
+def extract_python_script_target(command: str) -> str | None:
+    """Extract target Python script filename if command is executing a script file.
+
+    Returns relative script path if command is `python <script>.py`, else None.
+    """
+    cmd = command.strip()
+    if not cmd:
+        return None
+    try:
+        parts = shlex.split(cmd, posix=False)
+    except Exception:
+        parts = cmd.split()
+    if not parts:
+        return None
+
+    first = Path(parts[0].strip("\"'")).name.lower()
+    if first not in ("python", "python.exe", "python3", "python3.exe", "py", "py.exe"):
+        return None
+
+    idx = 1
+    while idx < len(parts):
+        arg = parts[idx].strip("\"'")
+        if arg in ("-m", "-c", "/m", "/c"):
+            return None
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        if arg.endswith(".py"):
+            return arg
+        return None
+    return None
 
 
 def extract_bounded_traceback(output: str, max_lines: int = 15) -> str:
@@ -320,11 +364,23 @@ def extract_actionable_test_diagnostic(
         diagnostic["error_detail"] = syntax_error_match.group(1).strip()
         affected = diagnostic["affected_file"] or "the source file"
         loc_str = f" at line {diagnostic['line_number']}" if diagnostic["line_number"] else ""
-        diagnostic["action_instruction"] = (
-            f"Action Required: SyntaxError in '{affected}'{loc_str}: {diagnostic['error_detail']}. "
-            f"Inspect '{affected}' with 'read_file' around line {diagnostic['line_number'] or 1}, "
-            "fix the syntax error using 'edit_file', and re-run pytest."
-        )
+        file_on_disk = (workspace / affected).is_file() if (workspace and affected) else False
+        if not file_on_disk:
+            diagnostic["action_instruction"] = (
+                f"Action Required: SyntaxError in '{affected}'{loc_str}: "
+                f"{diagnostic['error_detail']}. "
+                f"CRITICAL: '{affected}' does NOT exist on disk because its previous write "
+                "was rejected. Do NOT attempt to use 'read_file' or 'edit_file' on nonexistent "
+                f"files! Use 'write_file' to create '{affected}' with valid Python code."
+            )
+        else:
+            diagnostic["action_instruction"] = (
+                f"Action Required: SyntaxError in '{affected}'{loc_str}: "
+                f"{diagnostic['error_detail']}. "
+                f"Inspect '{affected}' with 'read_file' around line "
+                f"{diagnostic['line_number'] or 1}, "
+                "fix the syntax error using 'edit_file', and re-run pytest."
+            )
         return diagnostic
 
     # 1d. Missing import / NameError detection
@@ -563,7 +619,26 @@ PROSE_STOPWORDS = {
     "named",
     "include",
     "including",
+    "closes",
+    "close",
+    "opens",
+    "open",
+    "terminates",
+    "terminate",
+    "handles",
+    "prints",
+    "print",
+    "reads",
+    "read",
+    "writes",
+    "exits",
+    "exit",
+    "quits",
+    "quit",
     # Prepositions & conjunctions
+    "a",
+    "an",
+    "the",
     "for",
     "with",
     "without",
@@ -646,6 +721,12 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
     - exceptions: Explicit error types (e.g. 'ValueError', 'ZeroDivisionError')
     - tests: Test suite expectations (e.g. 'Discoverable pytest tests')
     """
+    authoritative_task = re.split(
+        r"\n(?:Advisory requirements, test cases, documentation|Execution policy):",
+        task,
+        maxsplit=1,
+    )[0]
+
     requirements: dict[str, Any] = {
         "files": [],
         "classes": [],
@@ -654,12 +735,22 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
         "behaviors": [],
         "exceptions": [],
         "tests": [],
+        "readbacks": [],
         "min_test_count": None,
     }
 
-    # 1. Deliverable file names (supporting subdirectories)
-    file_matches = re.findall(r"\b([a-zA-Z0-9_\-/\\]+\.(?:py|json|md|ya?ml|txt|toml))\b", task)
-    requirements["files"] = sorted({Path(f).as_posix() for f in file_matches})
+    # 1. Deliverable file names (supporting subdirectories and cross-language web/source files)
+    file_matches = re.findall(
+        r"\b([a-zA-Z0-9_\-/\\]+\.(?:py|json|md|ya?ml|txt|toml|html?|css|scss|m?js|cjs|jsx|tsx?|svg|xml|sql))\b",
+        authoritative_task,
+    )
+    requirements["files"] = sorted(
+        {
+            re.sub(r"^(?:\./)+", "", posixpath.normpath(f.replace("\\", "/").strip()))
+            for f in file_matches
+        }
+    )
+    task = authoritative_task
 
     # 2. Required classes
     extracted_classes: set[str] = set()
@@ -748,8 +839,15 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
 
     # Rule 1: Explicit signature with parentheses: name(...)
     for match in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)", task):
-        args_str = match.group(2).strip().lower()
+        args_raw = match.group(2).strip()
+        args_str = args_raw.lower()
         if args_str.startswith(("e.g", "eg", "i.e", "ie", "for example", "see", "such as")):
+            continue
+        if (
+            (args_raw.isupper() and len(args_raw) > 1)
+            or re.match(r"^[A-Z0-9\s/_\-]+$", args_raw)
+            or any(w in args_str for w in ("eof", "keyboardinterrupt", "stdin", "stdout", "stderr"))
+        ):
             continue
         name = match.group(1)
         if (
@@ -882,11 +980,11 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
 
     # 5. Behaviors
     behaviors: list[str] = []
-    ret_match = re.search(
-        r"\breturn(?:s|ing)?\s+(?:a\s+)?(boolean|bool|integer|int|float|string|str|dict|list)\s+values?\b",
-        task,
-        re.IGNORECASE,
+    ret_pattern = (
+        r"\breturn(?:s|ing)?\s+(?:a\s+)?"
+        r"(boolean|bool|integer|int|float|string|str|dict|list)\s+values?\b"
     )
+    ret_match = re.search(ret_pattern, task, re.IGNORECASE)
     if ret_match:
         t_name = ret_match.group(1).lower()
         if t_name in ("boolean", "bool"):
@@ -902,16 +1000,35 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
     if re.search(r"\bnegative\s+(?:integers?|numbers?|inputs?|values?)\b", task, re.IGNORECASE):
         behaviors.append("Correct negative integer handling")
 
+    if re.search(
+        r"\b(?:floating[\s-]+point|float(?:ing)?[\s-]+(?:numbers?|inputs?|values?|operands?|cases?|tests?|arithmetic))\b",
+        task,
+        re.IGNORECASE,
+    ):
+        behaviors.append("Floating-point handling")
+
+    has_div_by_zero = bool(
+        re.search(r"\b(?:divid(?:e|ing)|division)[\s-]+by[\s-]+zero\b", task, re.IGNORECASE)
+    )
+    if has_div_by_zero:
+        behaviors.append("Division by zero handling")
+
+    task_without_div_zero = re.sub(
+        r"\b(?:divid(?:e|ing)|division)[\s-]+by[\s-]+zero\b",
+        " ",
+        task,
+        flags=re.IGNORECASE,
+    )
     has_zero_mention = bool(
         re.search(
             r"\b(?:handle\s+)?zero(?:\s+correctly|\s+handling|\s+inputs?|\s+values?)?\b",
-            task,
+            task_without_div_zero,
             re.IGNORECASE,
         )
     )
     if has_zero_mention and (
         not re.search(r"ZeroDivisionError", task)
-        or re.search(r"\bhandle\s+zero\b", task, re.IGNORECASE)
+        or re.search(r"\bhandle\s+zero\b", task_without_div_zero, re.IGNORECASE)
     ):
         behaviors.append("Correct zero handling")
 
@@ -923,7 +1040,17 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
 
     # 7. Tests
     tests_req: list[str] = []
-    if not re.search(r"\bdo\s+not\s+create\s+any\s+files\b", task, re.IGNORECASE):
+    prohibits_tests = bool(
+        re.search(
+            r"\b(?:do\s+not\s+(?:create|write)\s+(?:any\s+files|test\s+files|tests?)|"
+            r"no\s+test\s+files?|without\s+(?:generating\s+)?test\s+files?)\b",
+            task,
+            re.IGNORECASE,
+        )
+    )
+    if not prohibits_tests and not re.search(
+        r"\bdo\s+not\s+create\s+any\s+files\b", task, re.IGNORECASE
+    ):
         has_test_file = any(
             f.startswith("test_") or f.endswith("_test.py") for f in requirements["files"]
         )
@@ -932,7 +1059,8 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
         elif re.search(r"\bunit\s+tests?\b", task, re.IGNORECASE):
             tests_req.append("Unit tests")
         elif re.search(
-            r"\b(?:write|create|implement|run)\s+(?:at\s+least\s+\d+\s+)?(?:meaningful\s+)?tests?\b",
+            r"\b(?<!do\snot\s)(?<!never\s)(?:write|create|implement|run)\s+(?:at\s+least\s+\d+\s+)?"
+            r"(?:meaningful\s+)?tests?\b",
             task,
             re.IGNORECASE,
         ):
@@ -967,6 +1095,27 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
 
     requirements["execution"] = requires_exec
 
+    # 10. Requested file readbacks (tracked individually)
+    readbacks: set[str] = set()
+    read_all_pattern = (
+        r"\b(?:read\s+(?:it|them|each\s+file|every\s+file|all(?:\s+\w+){0,2}\s+files?)\s+back|"
+        r"read\s+back\s+(?:it|them|each\s+file|every\s+file|all(?:\s+\w+){0,2}\s+files?)|"
+        r"read\s+all(?:\s+(?:two|three|four|five|six|seven|eight|nine|ten|\d+))?"
+        r"(?:\s+(?:requested|created))?\s+files?)\b"
+    )
+    if re.search(read_all_pattern, task, re.IGNORECASE):
+        readbacks.update(requirements["files"])
+    else:
+        for fpath in requirements["files"]:
+            fname = Path(fpath).name
+            if re.search(
+                rf"\bread(?:\s+back)?\s+(?:the\s+)?(?:[`'\"]?(?:{re.escape(fpath)}|{re.escape(fname)})[`'\"]?)\b",
+                task,
+                re.IGNORECASE,
+            ):
+                readbacks.add(fpath)
+    requirements["readbacks"] = sorted(readbacks)
+
     return requirements
 
 
@@ -998,6 +1147,8 @@ def verify_requirement_coverage(
     task: str,
     workspace: Path,
     evidence: VerificationEvidence,
+    *,
+    execute_behavioral_checks: bool = True,
 ) -> tuple[str, list[str]]:
     """Evaluate workspace deliverables and tests against task requirements using AST inspection.
 
@@ -1016,6 +1167,7 @@ def verify_requirement_coverage(
         f for f in reqs["files"] if not (len(Path(f).parts) == 1 and f in qualified_basenames)
     ]
 
+    missing_files: list[str] = []
     for expected_file in resolved_expected_files:
         full_path = workspace / expected_file
         if full_path.is_file() and full_path.stat().st_size > 0:
@@ -1029,15 +1181,50 @@ def verify_requirement_coverage(
             and p.stat().st_size > 0
         ]
         if not candidates:
+            missing_files.append(expected_file)
             unverified.append(f"Expected deliverable file '{expected_file}' is missing or empty")
 
-    # 2. Inspect workspace Python files via AST across subdirectories
+    # 1b. Verify individually requested file readbacks
+    missing_readbacks: list[str] = []
+    files_read_map = getattr(evidence, "files_read", {}) or {}
+    for rb_file in reqs.get("readbacks", []):
+        if rb_file in missing_files:
+            missing_readbacks.append(rb_file)
+            continue
+        rb_path = workspace / rb_file
+        if not rb_path.is_file():
+            candidates = [
+                p
+                for p in workspace.rglob(Path(rb_file).name)
+                if not any(part in ignore_dirs for part in p.parts) and p.is_file()
+            ]
+            rb_path = candidates[0] if candidates else rb_path
+        if not rb_path.is_file():
+            missing_readbacks.append(rb_file)
+            continue
+        rel_rb = rb_path.relative_to(workspace).as_posix()
+        recorded_hash = files_read_map.get(rb_file) or files_read_map.get(rel_rb)
+        current_rb_hash = _hash_file(rb_path.resolve())
+        if not recorded_hash or recorded_hash != current_rb_hash:
+            missing_readbacks.append(rb_file)
+            unverified.append(f"Requested file readback missing or stale for '{rb_file}'")
+
+    # 2. Inspect workspace Python and JS/TS source files across subdirectories
     py_files = [
         p for p in workspace.rglob("*.py") if not any(part in ignore_dirs for part in p.parts)
+    ]
+    js_extensions = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
+    js_files = [
+        p
+        for p in workspace.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in js_extensions
+        and not any(part in ignore_dirs for part in p.parts)
     ]
 
     defined_functions: set[str] = set()
     defined_classes: dict[str, dict[str, bool]] = {}
+    defined_exceptions: set[str] = set()
     test_functions: set[str] = set()
     tested_calls: set[str] = set()
     tested_exceptions: set[str] = set()
@@ -1045,11 +1232,12 @@ def verify_requirement_coverage(
     has_positive_test_input = False
     has_negative_test_input = False
     has_zero_test_input = False
+    has_float_test_input = False
 
     for py_file in py_files:
         is_test = py_file.name.startswith("test_") or py_file.name.endswith("_test.py")
         try:
-            content = py_file.read_text(encoding="utf-8", errors="replace")
+            content = py_file.read_text(encoding="utf-8-sig", errors="replace")
             tree = ast.parse(content, filename=str(py_file))
 
             # Check for pytest.main() without test_* functions in test files
@@ -1101,6 +1289,8 @@ def verify_requirement_coverage(
                         if isinstance(node.value, bool):
                             has_boolean_test_assert = True
                         elif isinstance(node.value, (int, float)):
+                            if isinstance(node.value, float):
+                                has_float_test_input = True
                             if node.value == 0:
                                 has_zero_test_input = True
                             elif node.value > 0:
@@ -1114,6 +1304,19 @@ def verify_requirement_coverage(
                         and isinstance(node.operand.value, (int, float))
                     ):
                         has_negative_test_input = True
+                else:
+                    if isinstance(node, ast.Raise):
+                        if isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name):
+                            defined_exceptions.add(node.exc.func.id)
+                        elif isinstance(node.exc, ast.Name):
+                            defined_exceptions.add(node.exc.id)
+                    elif isinstance(node, ast.ExceptHandler):
+                        if isinstance(node.type, ast.Name):
+                            defined_exceptions.add(node.type.id)
+                        elif isinstance(node.type, ast.Tuple):
+                            for elt in node.type.elts:
+                                if isinstance(elt, ast.Name):
+                                    defined_exceptions.add(elt.id)
         except Exception:
             continue
 
@@ -1148,10 +1351,16 @@ def verify_requirement_coverage(
         if fn not in defined_functions:
             unverified.append(f"Requested function '{fn}' was not defined in deliverables")
 
-    # 5. Verify requested exceptions are exercised in tests
+    # 5. Verify requested exceptions are exercised in tests or defined/handled
     for exc in reqs["exceptions"]:
-        if exc not in tested_exceptions:
-            unverified.append(f"Requested exception '{exc}' is not exercised in tests")
+        if reqs["tests"]:
+            if exc not in tested_exceptions:
+                unverified.append(f"Requested exception '{exc}' is not exercised in tests")
+        else:
+            if exc not in defined_exceptions and exc not in tested_exceptions:
+                unverified.append(
+                    f"Requested exception '{exc}' was neither raised nor handled in deliverables"
+                )
 
     # 6. Verify requested test suite and test execution evidence
     if reqs["tests"]:
@@ -1188,14 +1397,287 @@ def verify_requirement_coverage(
                     f"Automated tests did not pass (exit code {evidence.test_exit_code})"
                 )
 
-    # 7. Verify requested behaviors are exercised
+    if execute_behavioral_checks:
+        # 7. Independent behavioral evaluation where available
+        calc_file = workspace / "calculator.py"
+        if calc_file.is_file() and {"add", "subtract", "multiply", "divide"}.issubset(
+            set(reqs["functions"]) | defined_functions
+        ):
+            try:
+                from tests.acceptance.test_calculator_behavior import (
+                    evaluate_calculator_implementation,
+                    load_module_from_file,
+                )
+
+                calc_mod = load_module_from_file(calc_file, f"eval_calc_{workspace.name}")
+                expected_exc = (
+                    ValueError if "ValueError" in reqs["exceptions"] else ZeroDivisionError
+                )
+                scorecard = evaluate_calculator_implementation(
+                    calc_mod, expected_zero_division_exc=expected_exc
+                )
+                if not scorecard.get("all_passed"):
+                    for fail in scorecard.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on calculator.py: {exc}")
+
+        # 7b. Independent behavioral evaluation for calculator deliverable
+        is_interactive_task = any(
+            kw in task.lower()
+            for kw in ("interactive", "stdin", "input", "prompt", "menu", "ask", "asks")
+        )
+        if (
+            calc_file.is_file()
+            and is_interactive_task
+            and (
+                "calculate" in (set(reqs["functions"]) | defined_functions)
+                or "calculate" in task.lower()
+            )
+        ):
+            try:
+                from yok_ai.agent.interactive import evaluate_calculator_deliverable
+
+                calc_score = evaluate_calculator_deliverable(workspace)
+                if calc_score.get("all_passed"):
+                    evidence.behavioral_checks = (
+                        evidence.behavioral_checks or []
+                    ) + calc_score.get("checks", [])
+                else:
+                    for fail in calc_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on calculator.py: {exc}")
+
+        # 7c. Independent behavioral evaluation for temperature converter deliverable
+        conv_file = workspace / "converter.py"
+        if is_interactive_task and (
+            conv_file.is_file()
+            or (
+                "converter" in task.lower()
+                or "temperature" in task.lower()
+                or "convert_temperature" in task.lower()
+            )
+        ):
+            try:
+                from yok_ai.agent.interactive import evaluate_temperature_converter_deliverable
+
+                conv_score = evaluate_temperature_converter_deliverable(workspace)
+                if conv_score.get("all_passed"):
+                    evidence.behavioral_checks = (
+                        evidence.behavioral_checks or []
+                    ) + conv_score.get("checks", [])
+                else:
+                    for fail in conv_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on converter.py: {exc}")
+
+        # 7d. Independent behavioral evaluation for BMI deliverable
+        bmi_file = workspace / "bmi.py"
+        if is_interactive_task and (
+            bmi_file.is_file() or ("bmi" in task.lower() or "calculate_bmi" in task.lower())
+        ):
+            try:
+                from yok_ai.agent.interactive import evaluate_bmi_deliverable
+
+                bmi_score = evaluate_bmi_deliverable(workspace)
+                if bmi_score.get("all_passed"):
+                    evidence.behavioral_checks = (evidence.behavioral_checks or []) + bmi_score.get(
+                        "checks", []
+                    )
+                else:
+                    for fail in bmi_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on bmi.py: {exc}")
+
+        # 7d2. Independent behavioral evaluation for Height Estimator deliverable
+        he_file = workspace / "height_estimator.py"
+        if is_interactive_task and (
+            he_file.is_file()
+            or (
+                "height_estimator" in task.lower()
+                or "estimate_height" in task.lower()
+                or (
+                    "height" in task.lower()
+                    and not bool(re.search(r"\bbmi(?:\.py)?\b", task, re.IGNORECASE))
+                )
+            )
+        ):
+            try:
+                from yok_ai.agent.interactive import evaluate_height_estimator_deliverable
+
+                he_score = evaluate_height_estimator_deliverable(workspace)
+                if he_score.get("all_passed"):
+                    evidence.behavioral_checks = (evidence.behavioral_checks or []) + he_score.get(
+                        "checks", []
+                    )
+                else:
+                    for fail in he_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(
+                    f"Independent behavioral check error on height_estimator.py: {exc}"
+                )
+
+        # 7d3. Independent behavioral evaluation for Student Grade Calculator deliverable
+        gc_file = workspace / "grade_calculator.py"
+        if is_interactive_task and (
+            gc_file.is_file()
+            or (
+                "grade_calculator" in task.lower()
+                or ("grade" in task.lower() and "calculator" in task.lower())
+            )
+        ):
+            try:
+                from yok_ai.agent.interactive import (
+                    evaluate_student_grade_calculator_deliverable,
+                )
+
+                gc_score = evaluate_student_grade_calculator_deliverable(workspace)
+                if gc_score.get("all_passed"):
+                    evidence.behavioral_checks = (evidence.behavioral_checks or []) + gc_score.get(
+                        "checks", []
+                    )
+                else:
+                    for fail in gc_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(
+                    f"Independent behavioral check error on grade_calculator.py: {exc}"
+                )
+
+        # 7d4. Independent behavioral evaluation for User Details deliverable
+        ud_file = workspace / "user_details.py"
+        if ud_file.is_file() or (
+            "user_details" in task.lower() or ("user" in task.lower() and "details" in task.lower())
+        ):
+            try:
+                from yok_ai.agent.interactive import (
+                    evaluate_user_details_deliverable,
+                )
+
+                ud_score = evaluate_user_details_deliverable(workspace)
+                if ud_score.get("all_passed"):
+                    evidence.behavioral_checks = (evidence.behavioral_checks or []) + ud_score.get(
+                        "checks", []
+                    )
+                else:
+                    for fail in ud_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on user_details.py: {exc}")
+
+        # 7d5. Independent behavioral evaluation for Interest Calculator deliverable
+        ic_file = workspace / "interest_calculator.py"
+        if ic_file.is_file() or (
+            "interest_calculator" in task.lower()
+            or ("interest" in task.lower() and "calculator" in task.lower())
+        ):
+            try:
+                from yok_ai.agent.interactive import (
+                    evaluate_interest_calculator_deliverable,
+                )
+
+                ic_score = evaluate_interest_calculator_deliverable(workspace)
+                if ic_score.get("all_passed"):
+                    evidence.behavioral_checks = (evidence.behavioral_checks or []) + ic_score.get(
+                        "checks", []
+                    )
+                else:
+                    for fail in ic_score.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(
+                    f"Independent behavioral check error on interest_calculator.py: {exc}"
+                )
+
+        gm_file = workspace / "grade_manager.py"
+        if gm_file.is_file() and {"calculate_average", "assign_grade", "is_pass"}.issubset(
+            set(reqs["functions"]) | defined_functions
+        ):
+            try:
+                from tests.acceptance.test_grade_manager_behavior import (
+                    evaluate_grade_manager_implementation,
+                    load_module_from_file,
+                )
+
+                gm_mod = load_module_from_file(gm_file, f"eval_gm_{workspace.name}")
+                scorecard = evaluate_grade_manager_implementation(gm_mod)
+                if not scorecard.get("all_passed"):
+                    for fail in scorecard.get("failed_checks", []):
+                        unverified.append(f"Independent behavioral check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent behavioral check error on grade_manager.py: {exc}")
+
+        # 7e. Independent behavioral evaluation for SQLite CRUD deliverables
+        student_file = workspace / "student.py"
+        db_file = workspace / "db.py"
+        if student_file.is_file() and db_file.is_file():
+            try:
+                from yok_ai.agent.sqlite_verifier import evaluate_sqlite_crud_implementation
+
+                sqlite_score = evaluate_sqlite_crud_implementation(workspace)
+                if not sqlite_score.get("all_passed"):
+                    for fail in sqlite_score.get("failed_checks", []):
+                        unverified.append(f"Independent SQLite check failed: {fail}")
+            except Exception as exc:
+                unverified.append(f"Independent SQLite check error: {exc}")
+
+        # 7f. Behavioral acceptance evaluation for interactive and CLI programs
+        from yok_ai.agent.interactive import (
+            execute_behavioral_check,
+            extract_behavioral_cases,
+        )
+
+        behavioral_cases = extract_behavioral_cases(task)
+        if behavioral_cases:
+            for b_case in behavioral_cases:
+                target_script = b_case.command.replace("python ", "").strip()
+                target_file = workspace / target_script
+                if not target_file.is_file():
+                    candidates = [
+                        p
+                        for p in workspace.rglob(Path(target_script).name)
+                        if not any(part in IGNORE_WORKSPACE_DIRS for part in p.parts)
+                        and p.is_file()
+                    ]
+                    if candidates:
+                        target_file = candidates[0]
+                if target_file.is_file():
+                    b_res = execute_behavioral_check(b_case, workspace)
+                    if not b_res.passed:
+                        err_msg = b_res.error_message
+                        unverified.append(
+                            f"Interactive check failed for '{b_case.description}': {err_msg}"
+                        )
+
+        # 7g. General-purpose behavioral verification gate for arbitrary Python tasks
+        try:
+            from yok_ai.agent.general_verifier import evaluate_general_python_deliverable
+
+            gen_score = evaluate_general_python_deliverable(task, workspace, evidence)
+            if gen_score.get("cases_evaluated", 0) > 0:
+                if not gen_score.get("all_passed"):
+                    evidence.verification_status = "VERIFICATION_INCOMPLETE"
+                    for fail in gen_score.get("failed_checks", []):
+                        unverified.append(f"Acceptance case not satisfied: {fail}")
+                else:
+                    for passed_c in gen_score.get("passed_checks", []):
+                        if evidence.behavioral_checks is not None:
+                            evidence.behavioral_checks.append({"name": passed_c, "passed": True})
+        except Exception as exc:
+            unverified.append(f"General deliverable verification error: {exc}")
+
+    # 8. Verify requested behaviors are exercised
     for behavior in reqs["behaviors"]:
         if behavior == "Boolean return values":
             if not has_boolean_test_assert:
                 impl_has_bool = False
                 for p in py_files:
                     if not (p.name.startswith("test_") or p.name.endswith("_test.py")):
-                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        txt = p.read_text(encoding="utf-8-sig", errors="replace")
                         if "bool" in txt or "True" in txt or "False" in txt:
                             impl_has_bool = True
                             break
@@ -1204,72 +1686,242 @@ def verify_requirement_coverage(
                         "Requested behavior 'Boolean return values' is not exercised in tests"
                     )
         elif behavior == "Correct positive integer handling":
-            if not has_positive_test_input:
-                unverified.append(
-                    "Requested behavior 'Correct positive integer handling' "
-                    "is not exercised in tests"
+            if reqs["tests"]:
+                if not has_positive_test_input:
+                    unverified.append(
+                        "Requested behavior 'Correct positive integer handling' "
+                        "is not exercised in tests"
+                    )
+            else:
+                has_pos_in_code = False
+                for p in py_files:
+                    if not (p.name.startswith("test_") or p.name.endswith("_test.py")):
+                        try:
+                            t = ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
+                            for n in ast.walk(t):
+                                if (
+                                    isinstance(n, ast.Constant)
+                                    and isinstance(n.value, (int, float))
+                                    and n.value > 0
+                                ):
+                                    has_pos_in_code = True
+                                    break
+                                elif isinstance(n, ast.Compare):
+                                    for op in n.ops:
+                                        if isinstance(op, (ast.Gt, ast.GtE)):
+                                            has_pos_in_code = True
+                                            break
+                        except Exception:
+                            pass
+                    if has_pos_in_code:
+                        break
+                has_pos_in_behavior = any(
+                    "positive" in c.get("name", "").lower() and c.get("passed")
+                    for c in (evidence.behavioral_checks or [])
                 )
+                if not has_pos_in_code and not has_pos_in_behavior and not has_positive_test_input:
+                    unverified.append(
+                        "Requested behavior 'Correct positive integer handling' "
+                        "is not handled in deliverables"
+                    )
         elif behavior == "Correct negative integer handling":
-            if not has_negative_test_input:
+            if reqs["tests"]:
+                if not has_negative_test_input:
+                    unverified.append(
+                        "Requested behavior 'Correct negative integer handling' "
+                        "is not exercised in tests"
+                    )
+            else:
+                has_neg_in_code = False
+                for p in py_files:
+                    if not (p.name.startswith("test_") or p.name.endswith("_test.py")):
+                        try:
+                            t = ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
+                            for n in ast.walk(t):
+                                if (
+                                    isinstance(n, ast.UnaryOp)
+                                    and isinstance(n.op, ast.USub)
+                                    and isinstance(n.operand, ast.Constant)
+                                ):
+                                    has_neg_in_code = True
+                                    break
+                                elif isinstance(n, ast.Compare):
+                                    for op in n.ops:
+                                        if isinstance(op, (ast.Lt, ast.LtE)):
+                                            has_neg_in_code = True
+                                            break
+                                elif (
+                                    isinstance(n, ast.Constant)
+                                    and isinstance(n.value, (int, float))
+                                    and n.value < 0
+                                ):
+                                    has_neg_in_code = True
+                                    break
+                        except Exception:
+                            pass
+                    if has_neg_in_code:
+                        break
+                has_neg_in_behavior = any(
+                    "negative" in c.get("name", "").lower() and c.get("passed")
+                    for c in (evidence.behavioral_checks or [])
+                )
+                if not has_neg_in_code and not has_neg_in_behavior and not has_negative_test_input:
+                    unverified.append(
+                        "Requested behavior 'Correct negative integer handling' "
+                        "is not handled in deliverables"
+                    )
+        elif behavior == "Division by zero handling":
+            from yok_ai.agent.static_analysis import (
+                has_js_division_by_zero_guard,
+                has_python_division_by_zero_guard,
+            )
+
+            non_test_py = [
+                p
+                for p in py_files
+                if not (p.name.startswith("test_") or p.name.endswith("_test.py"))
+            ]
+            non_test_js = [
+                p
+                for p in js_files
+                if not (
+                    p.name.startswith("test_")
+                    or p.name.endswith((".test.js", ".spec.js", ".test.ts", ".spec.ts"))
+                )
+            ]
+
+            static_div_verified = False
+            static_reasons: list[str] = []
+
+            for p in non_test_py:
+                ok, reason = has_python_division_by_zero_guard(
+                    p.read_text(encoding="utf-8-sig", errors="replace")
+                )
+                if ok:
+                    static_div_verified = True
+                elif "No Python division" not in reason:
+                    static_div_verified = False
+                    static_reasons.append(f"{p.relative_to(workspace).as_posix()}: {reason}")
+                    break
+
+            if not static_reasons:
+                for p in non_test_js:
+                    ok, reason = has_js_division_by_zero_guard(
+                        p.read_text(encoding="utf-8-sig", errors="replace")
+                    )
+                    if ok:
+                        static_div_verified = True
+                    elif "No JavaScript division" not in reason:
+                        static_div_verified = False
+                        static_reasons.append(f"{p.relative_to(workspace).as_posix()}: {reason}")
+                        break
+
+            has_div_in_behavior = any(
+                ("zero" in c.get("name", "").lower() or "div" in c.get("name", "").lower())
+                and c.get("passed")
+                for c in (evidence.behavioral_checks or [])
+            )
+
+            if reqs["tests"] and non_test_py:
+                if (
+                    not has_zero_test_input
+                    and "ZeroDivisionError" not in tested_exceptions
+                    and "ValueError" not in tested_exceptions
+                ):
+                    unverified.append(
+                        "Behavioral/test evidence missing for 'Division by zero handling': "
+                        "no zero-division test case found in Python tests"
+                    )
+                elif not static_div_verified and not has_div_in_behavior:
+                    detail = (
+                        "; ".join(static_reasons)
+                        if static_reasons
+                        else "no guarded division-by-zero implementation found in source files"
+                    )
+                    unverified.append(
+                        f"Static evidence insufficient for 'Division by zero handling': {detail}"
+                    )
+            elif not static_div_verified and not has_div_in_behavior:
+                detail = (
+                    "; ".join(static_reasons)
+                    if static_reasons
+                    else "no guarded division-by-zero implementation found in source files"
+                )
                 unverified.append(
-                    "Requested behavior 'Correct negative integer handling' "
-                    "is not exercised in tests"
+                    f"Static evidence insufficient for 'Division by zero handling': {detail}"
                 )
         elif behavior == "Correct zero handling":
-            if not has_zero_test_input:
-                unverified.append(
-                    "Requested behavior 'Correct zero handling' is not exercised in tests"
+            if reqs["tests"]:
+                if not has_zero_test_input:
+                    unverified.append(
+                        "Requested behavior 'Correct zero handling' is not exercised in tests"
+                    )
+            else:
+                has_zero_in_code = False
+                for p in py_files:
+                    if not (p.name.startswith("test_") or p.name.endswith("_test.py")):
+                        try:
+                            t = ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
+                            for n in ast.walk(t):
+                                if isinstance(n, ast.Constant) and n.value == 0:
+                                    has_zero_in_code = True
+                                    break
+                        except Exception:
+                            pass
+                    if has_zero_in_code:
+                        break
+                if not has_zero_in_code and not py_files and js_files:
+                    from yok_ai.agent.static_analysis import strip_js_comments_and_strings
+
+                    for p in js_files:
+                        cleaned_js = strip_js_comments_and_strings(
+                            p.read_text(encoding="utf-8-sig", errors="replace")
+                        )
+                        if re.search(r"===?\s*0\b|\b0\s*===?", cleaned_js):
+                            has_zero_in_code = True
+                            break
+                has_zero_in_behavior = any(
+                    "zero" in c.get("name", "").lower() and c.get("passed")
+                    for c in (evidence.behavioral_checks or [])
                 )
+                if not has_zero_in_code and not has_zero_in_behavior and not has_zero_test_input:
+                    unverified.append(
+                        "Static evidence insufficient for 'Correct zero handling': "
+                        "no zero-handling implementation found in source files"
+                    )
+        elif behavior == "Floating-point handling":
+            if reqs["tests"]:
+                if not has_float_test_input and "approx" not in tested_calls:
+                    unverified.append(
+                        "Requested behavior 'Floating-point handling' is not exercised in tests"
+                    )
+            else:
+                has_float_in_code = any(
+                    isinstance(n, ast.Constant) and isinstance(n.value, float)
+                    for p in py_files
+                    if not (p.name.startswith("test_") or p.name.endswith("_test.py"))
+                    for n in ast.walk(
+                        ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
+                    )
+                )
+                if not has_float_in_code and not any(
+                    "float" in c.get("name", "").lower() and c.get("passed")
+                    for c in (evidence.behavioral_checks or [])
+                ):
+                    unverified.append(
+                        "Static evidence insufficient for 'Floating-point handling': "
+                        "no floating-point handling found in deliverables"
+                    )
         else:
             tokens = [w.lower() for w in re.findall(r"\b[a-zA-Z_]{3,}\b", behavior)]
             found = False
             for p in py_files:
-                txt = p.read_text(encoding="utf-8", errors="replace").lower()
+                txt = p.read_text(encoding="utf-8-sig", errors="replace").lower()
                 if any(t in txt for t in tokens):
                     found = True
                     break
             if not found:
                 unverified.append(f"Requested behavior '{behavior}' is not exercised in tests")
-
-    # 8. Independent behavioral evaluation where available
-    calc_file = workspace / "calculator.py"
-    if calc_file.is_file() and {"add", "subtract", "multiply", "divide"}.issubset(
-        set(reqs["functions"]) | defined_functions
-    ):
-        try:
-            from tests.acceptance.test_calculator_behavior import (
-                evaluate_calculator_implementation,
-                load_module_from_file,
-            )
-
-            calc_mod = load_module_from_file(calc_file, f"eval_calc_{workspace.name}")
-            expected_exc = ValueError if "ValueError" in reqs["exceptions"] else ZeroDivisionError
-            scorecard = evaluate_calculator_implementation(
-                calc_mod, expected_zero_division_exc=expected_exc
-            )
-            if not scorecard.get("all_passed"):
-                for fail in scorecard.get("failed_checks", []):
-                    unverified.append(f"Independent behavioral check failed: {fail}")
-        except Exception as exc:
-            unverified.append(f"Independent behavioral check error on calculator.py: {exc}")
-
-    gm_file = workspace / "grade_manager.py"
-    if gm_file.is_file() and {"calculate_average", "assign_grade", "is_pass"}.issubset(
-        set(reqs["functions"]) | defined_functions
-    ):
-        try:
-            from tests.acceptance.test_grade_manager_behavior import (
-                evaluate_grade_manager_implementation,
-                load_module_from_file,
-            )
-
-            gm_mod = load_module_from_file(gm_file, f"eval_gm_{workspace.name}")
-            scorecard = evaluate_grade_manager_implementation(gm_mod)
-            if not scorecard.get("all_passed"):
-                for fail in scorecard.get("failed_checks", []):
-                    unverified.append(f"Independent behavioral check failed: {fail}")
-        except Exception as exc:
-            unverified.append(f"Independent behavioral check error on grade_manager.py: {exc}")
 
     # 9. Project contract validation (Phase 2.4)
     contract = extract_project_contract(task)
@@ -1282,7 +1934,51 @@ def verify_requirement_coverage(
     for violation in contract_res.violations:
         unverified.append(f"Contract violation: {violation.description}")
 
-    status = "FULL" if not unverified and (reqs["files"] or py_files) else "PARTIAL"
+    langs_checked: list[str] = []
+    if py_files:
+        langs_checked.append("python")
+    if js_files:
+        langs_checked.append("javascript")
+
+    behavioral_executed = bool(
+        evidence.test_commands_run
+        or evidence.execution_commands_run
+        or (execute_behavioral_checks and evidence.behavioral_checks)
+    )
+    behavioral_verified = behavioral_executed and bool(
+        evidence.tests_passed
+        or evidence.execution_status == "PASSED"
+        or any(c.get("passed") for c in (evidence.behavioral_checks or []))
+    )
+
+    static_issues = [
+        u for u in unverified if "Static evidence" in u or "placeholder" in u or "not defined" in u
+    ]
+    if hasattr(evidence, "requirement_evidence"):
+        evidence.requirement_evidence.update(
+            {
+                "filesystem": {
+                    "verified": not missing_files and not missing_readbacks,
+                    "expected_files": resolved_expected_files,
+                    "missing_files": missing_files,
+                    "readbacks_required": reqs.get("readbacks", []),
+                    "missing_readbacks": missing_readbacks,
+                },
+                "static_implementation": {
+                    "verified": not static_issues,
+                    "languages": langs_checked,
+                    "missing_evidence": static_issues,
+                },
+                "behavioral": {
+                    "verified": behavioral_verified,
+                    "executed": behavioral_executed,
+                    "tests_passed": evidence.tests_passed,
+                    "execution_status": evidence.execution_status,
+                },
+            }
+        )
+
+    status = "FULL" if not unverified and (reqs["files"] or py_files or js_files) else "PARTIAL"
     return status, unverified
 
 
@@ -1306,12 +2002,17 @@ class ReActAgent:
         max_failed_command_retries: int = 3,
         max_text_only_retries: int = 3,
         max_empty_response_retries: int = 3,
+        max_replan_attempts: int = 0,
         max_tool_calls_per_step: int = 5,
         enable_planning: bool = False,
         planner_model: str = "qwen3:4b",
         coder_model: str | None = None,
+        checkpoint_enabled: bool = True,
+        coverage_verifier: Callable | None = None,
     ) -> None:
         self.client = client
+        self.checkpoint_enabled = checkpoint_enabled
+        self.coverage_verifier = coverage_verifier or verify_requirement_coverage
         self.registry = registry
         self.workspace = workspace.resolve()
         self.enable_planning = enable_planning
@@ -1332,6 +2033,7 @@ class ReActAgent:
 
         self.max_verification_nudges = max(0, max_verification_nudges)
         self.max_recovery_attempts = max(0, max_recovery_attempts)
+        self.max_replan_attempts = max(0, max_replan_attempts)
         self.max_invalid_tool_retries = max(0, max_invalid_tool_retries)
         self.max_failed_command_retries = max(0, max_failed_command_retries)
         self.max_text_only_retries = max(0, max_text_only_retries)
@@ -1349,6 +2051,19 @@ class ReActAgent:
             except Exception as exc:
                 logger.warning("Observer notification raised exception: %s", exc)
 
+    def add_observer(self, observer: Callable[[AgentState, dict[str, Any]], None]) -> None:
+        """Register or chain an observer callback."""
+        if self.observer is None:
+            self.observer = observer
+        else:
+            prev_observer = self.observer
+
+            def chained(state: AgentState, data: dict[str, Any]) -> None:
+                prev_observer(state, data)
+                observer(state, data)
+
+            self.observer = chained
+
     def _generate_targeted_recovery_instruction(
         self,
         diagnostic: str,
@@ -1358,7 +2073,41 @@ class ReActAgent:
         file_read_hashes: dict[str, str] | None = None,
     ) -> str:
         """Generate targeted actionable recovery prompt based on specific failure evidence."""
+        if getattr(self.registry, "static_repair", False):
+            return (
+                "Inspect the authorized source and correct the original defect with a "
+                "unique bounded edit. Use static verification. Latest observation: "
+                + diagnostic[:400]
+            )
         diag_lower = diagnostic.lower()
+        if "interactive terminal" in diag_lower or "input_unavailable" in diag_lower:
+            return (
+                "Recovery Instruction: Interactive TTY is not attached. Do NOT edit source code. "
+                "To test interactive programs in automated sessions, run 'run_shell_command' "
+                "with execution_mode='captured' and pass input via 'stdin_data' "
+                "(e.g. stdin_data='...')."
+            )
+        if "repeated rejected" in diag_lower or "identical invalid code" in diag_lower:
+            return (
+                f"Recovery Instruction: {diagnostic}\n"
+                "CRITICAL: You are resubmitting rejected invalid code. Do NOT resubmit "
+                "identical code. Fix the Python syntax error: strings with quotes must be "
+                "properly escaped or use alternating quotes. Multiline strings MUST use "
+                "triple quotes ('''...''' or \"\"\"...\"\"\"). Call 'write_file' with "
+                "corrected code."
+            )
+        if (
+            "does not exist on disk" in diag_lower
+            or "file does not exist" in diag_lower
+            or "cannot edit" in diag_lower
+            or "prerequisite failed" in diag_lower
+        ):
+            return (
+                f"Recovery Instruction: {diagnostic}\n"
+                "CRITICAL: The target file DOES NOT EXIST on disk. "
+                "Do NOT attempt to read, edit, or execute files that do not exist! "
+                "You MUST use 'write_file' to create the file first with complete, valid code."
+            )
         if "collision error" in diag_lower or "cannot create package" in diag_lower:
             return (
                 f"Recovery Instruction: {diagnostic} "
@@ -1444,6 +2193,19 @@ class ReActAgent:
                 "list_directory or create unrequested files. Conclude now with a final "
                 "summary message."
             )
+        if "repeated shell command" in diag_lower:
+            cov_status, unverified = self.coverage_verifier(self.task, self.workspace, evidence)
+            if cov_status == "FULL" and not unverified:
+                return (
+                    "Recovery Instruction: Program execution succeeded (exit code 0) and all "
+                    "task requirements are verified. Do NOT execute redundant shell commands "
+                    "or edit files. Conclude now with a final summary response."
+                )
+            return (
+                f"Recovery Instruction: {diagnostic}. "
+                "The command was repeated with identical arguments without modifying files. "
+                "Inspect the output or apply necessary fixes before executing again."
+            )
         if evidence.files_modified and not evidence.tests_passed:
             return (
                 "Recovery Instruction: Workspace files have been modified. Re-run your automated "
@@ -1456,8 +2218,45 @@ class ReActAgent:
             "to make necessary modifications, or 'run_shell_command' to run 'python -m pytest'."
         )
 
-    def run(self, task: str) -> AgentRunResult:
+    def run(self, task: str, resume: bool = False) -> AgentRunResult:
         """Execute an autonomous task to completion, verification, or failure."""
+        if resume and not self.checkpoint_enabled:
+            raise ValueError("Resume is disabled for this execution mode")
+        try:
+            return self._run_impl(task, resume=resume)
+        except Exception as exc:
+            err_msg = f"Unexpected controller exception: {exc}"
+            logger.exception(err_msg)
+            from yok_ai.agent.checkpoint import CheckpointManager, TaskCheckpoint
+
+            cur_step = getattr(self, "_current_step", 1)
+            result = AgentRunResult(
+                task=task,
+                workspace=str(self.workspace),
+                final_state=AgentState.FAILED,
+                step_count=cur_step,
+                max_steps=self.max_steps,
+                final_message=err_msg,
+                errors=[err_msg],
+            )
+            try:
+                ckpt = TaskCheckpoint(
+                    task=task.strip(),
+                    step_count=cur_step,
+                    max_steps=self.max_steps,
+                    is_resumable=True,
+                    blocker_reason=err_msg,
+                )
+                if self.checkpoint_enabled:
+                    CheckpointManager.save_checkpoint(self.workspace, ckpt)
+                result.checkpoint_saved = self.checkpoint_enabled
+            except Exception as ckpt_exc:
+                logger.error(f"Failed to save emergency checkpoint: {ckpt_exc}")
+            self._notify_observer(AgentState.FAILED, {"error": err_msg, "result": result})
+            return result
+
+    def _run_impl(self, task: str, resume: bool = False) -> AgentRunResult:
+        """Internal execution loop for autonomous task."""
         cleaned_task = task.strip()
         if not cleaned_task:
             return AgentRunResult(
@@ -1478,6 +2277,10 @@ class ReActAgent:
             planner_model=self.planner_model if self.enable_planning else None,
             coder_model=self.coder_model,
         )
+        self._notify_observer(
+            AgentState.READY,
+            {"result": result, "step": 0},
+        )
 
         task_reqs = extract_task_requirements(cleaned_task)
         self.task_reqs = task_reqs
@@ -1494,57 +2297,140 @@ class ReActAgent:
         self.context.add_system_message(system_prompt)
         self.context.add_user_message(cleaned_task)
 
+        ckpt = None
+        valid_verified: list[str] = []
+        if resume:
+            from yok_ai.agent.checkpoint import CheckpointManager
+
+            ckpt = CheckpointManager.load_checkpoint(self.workspace)
+            if ckpt and ckpt.is_resumable:
+                result.resumed_from_checkpoint = True
+                if ckpt.authorization_blocked and ckpt.pending_command:
+                    result.evidence.authorization_blocked = True
+                    result.evidence.pending_execution_command = ckpt.pending_command
+                    result.evidence.pending_execution_mode = ckpt.pending_execution_mode
+                    result.evidence.pending_stdin_payload = ckpt.pending_stdin_payload
+                    result.final_state = AgentState.BLOCKED
+                    result.final_message = (
+                        f"Resumed task awaiting authorization for: {ckpt.pending_command}"
+                    )
+                    return result
+
+                for artifact in ckpt.verified_artifacts:
+                    art_path = self.workspace / artifact
+                    if art_path.is_file():
+                        if art_path.suffix == ".py":
+                            try:
+                                ast.parse(art_path.read_text(encoding="utf-8-sig"))
+                                valid_verified.append(artifact)
+                                result.evidence.files_created.add(artifact)
+                            except Exception:
+                                pass
+                        else:
+                            valid_verified.append(artifact)
+                            result.evidence.files_created.add(artifact)
+
+                pending_desc = (
+                    ", ".join(ckpt.pending_requirements)
+                    if ckpt.pending_requirements
+                    else "Continue task"
+                )
+                verified_desc = ", ".join(valid_verified) if valid_verified else "None"
+                resume_prompt = (
+                    "[RESUMING EXECUTION FROM SAVED CHECKPOINT]\n"
+                    f"Resumed from step {ckpt.step_count}. "
+                    f"Preserved verified deliverables: {verified_desc}.\n"
+                    f"Pending requirements: {pending_desc}."
+                )
+                self.context.add_user_message(resume_prompt)
+
         # Optional task planning step (Phase 2 dual-model routing)
         if self.enable_planning:
-            self._notify_observer(
-                AgentState.THINKING,
-                {"step": 0, "action": "planning", "model": self.planner_model},
-            )
-            from yok_ai.agent.planner import (
-                PlanValidationError,
-                TaskPlanner,
-                format_plan_for_coder,
-            )
+            if resume and ckpt and ckpt.plan:
+                from yok_ai.agent.planner import TaskPlan, format_plan_for_coder
 
-            planner = TaskPlanner(client=self.client, model=self.planner_model)
-            try:
-                plan = planner.generate_plan(cleaned_task)
-            except (PlanValidationError, LLMError, Exception) as exc:
-                err_msg = f"Task planning failed: {exc}"
-                logger.error(err_msg)
-                result.errors.append(err_msg)
-                result.final_state = AgentState.FAILED
-                result.evidence.verification_status = "FAILED"
-                result.final_message = err_msg
-                self._notify_observer(AgentState.FAILED, {"error": err_msg})
-                return result
+                result.plan = ckpt.plan
+                try:
+                    reused_plan = TaskPlan.model_validate(ckpt.plan)
+                    plan_text = format_plan_for_coder(reused_plan)
+                except Exception:
+                    plan_text = json.dumps(ckpt.plan, indent=2)
 
-            result.plan = plan.model_dump()
-            advisory_prompt = format_plan_for_coder(plan)
-            self.context.add_user_message(advisory_prompt)
+                advisory_prompt = "[PRESERVED TASK PLAN FROM CHECKPOINT]\n" + plan_text
+                self.context.add_user_message(advisory_prompt)
+                plan_diag = StepDiagnosticRecord(
+                    step=ckpt.step_count,
+                    model=self.planner_model,
+                    response_type="plan",
+                    recovery_counters={},
+                    verification_state="UNVERIFIED",
+                    controller_injected_instruction=False,
+                    injected_instruction_summary="Reused preserved task plan",
+                    model_followed_instruction=True,
+                    context_message_count=len(self.context.messages),
+                )
+                result.step_diagnostics.append(plan_diag)
+            else:
+                self._notify_observer(
+                    AgentState.THINKING,
+                    {"step": 0, "action": "planning", "model": self.planner_model},
+                )
+                from yok_ai.agent.planner import (
+                    PlanValidationError,
+                    TaskPlanner,
+                    format_plan_for_coder,
+                )
 
-            plan_diag = StepDiagnosticRecord(
-                step=0,
-                model=self.planner_model,
-                response_type="plan",
-                recovery_counters={},
-                verification_state="UNVERIFIED",
-                controller_injected_instruction=False,
-                injected_instruction_summary="Task planning",
-                model_followed_instruction=True,
-                context_message_count=len(self.context.messages),
-            )
-            result.step_diagnostics.append(plan_diag)
+                planner = TaskPlanner(
+                    client=self.client,
+                    model=self.planner_model,
+                    observer=lambda tel: self._notify_observer(
+                        AgentState.THINKING, {"planner_telemetry": tel}
+                    ),
+                )
+                try:
+                    plan = planner.generate_plan(cleaned_task)
+                except (PlanValidationError, LLMError, Exception) as exc:
+                    err_msg = f"Task planning failed: {exc}"
+                    logger.error(err_msg)
+                    result.errors.append(err_msg)
+                    result.final_state = AgentState.FAILED
+                    result.evidence.verification_status = "FAILED"
+                    result.final_message = err_msg
+                    self._notify_observer(AgentState.FAILED, {"error": err_msg})
+                    return result
+
+                result.plan = plan.model_dump()
+                if callable(getattr(self.client, "on_validated_plan", None)):
+                    self.client.on_validated_plan(plan)
+                advisory_prompt = format_plan_for_coder(plan)
+                self.context.add_user_message(advisory_prompt)
+
+                plan_diag = StepDiagnosticRecord(
+                    step=0,
+                    model=self.planner_model,
+                    response_type="plan",
+                    recovery_counters={},
+                    verification_state="UNVERIFIED",
+                    controller_injected_instruction=False,
+                    injected_instruction_summary="Task planning",
+                    model_followed_instruction=True,
+                    context_message_count=len(self.context.messages),
+                )
+                result.step_diagnostics.append(plan_diag)
 
         tool_context = ToolContext(
             workspace=self.workspace,
             authorizer=self.authorizer,
             timeout=60.0,
+            extra={"agent_created_paths": result.evidence.files_created},
         )
 
-        requires_testing = bool(task_reqs.get("tests"))
-        requires_execution = bool(task_reqs.get("execution"))
+        runtime_allowed = getattr(self.registry, "runtime_requested", True)
+        requires_testing = runtime_allowed and bool(task_reqs.get("tests"))
+        requires_execution = runtime_allowed and bool(task_reqs.get("execution"))
         authorization_denied_count = 0
+        auth_denial_by_path: dict[str, int] = {}
         conversational_code_warned = False
         last_action_signature: str | None = None
         last_text_content: str | None = None
@@ -1554,13 +2440,17 @@ class ReActAgent:
         failed_command_retries = 0
         text_only_retries = 0
         empty_response_retries = 0
+        truncation_retries = 0
         verification_nudges = 0
         partial_coverage_nudges = 0
         consecutive_redundant = 0
         recovery_attempts = 0
+        replan_attempts = 0
 
         # Semantic progress tracking state
         file_read_hashes: dict[str, str] = {}
+        edit_failure_counts: dict[tuple[str, str, str, str], int] = {}
+        edit_category_counts: dict[tuple[str, str, str], int] = {}
         snapshot_at_last_test: dict[str, str] | None = None
         snapshot_at_passing_test: dict[str, str] | None = None
         files_modified_after_passing_test = False
@@ -1570,9 +2460,35 @@ class ReActAgent:
         failed_edit_target_file: str | None = None
         last_test_failure_sig: tuple[Any, ...] | None = None
 
-        for step_idx in range(1, self.max_steps + 1):
-            result.step_count = step_idx
+        from yok_ai.agent.workspace_tracker import WorkspaceTracker
 
+        workspace_tracker = WorkspaceTracker(self.workspace)
+        pre_existing_files = {
+            p for p, s in workspace_tracker.files.items() if s.ownership_or_constraints == "user"
+        }
+        result.evidence.pre_existing_files = pre_existing_files
+
+        start_step = 1
+        if resume and ckpt and ckpt.step_count > 0:
+            start_step = ckpt.step_count + 1
+        end_step = (
+            max(self.max_steps + 1, start_step + 5)
+            if start_step > self.max_steps
+            else self.max_steps + 1
+        )
+
+        for step_idx in range(start_step, end_step):
+            result.step_count = step_idx
+            self._current_step = step_idx
+
+            if (
+                isinstance(getattr(self.client, "stop_reason", None), str)
+                and self.client.stop_reason
+            ):
+                result.final_state = AgentState.FAILED
+                result.final_message = "No-progress stall: " + self.client.stop_reason
+                result.errors.append(result.final_message)
+                return result
             definitions = self.registry.get_definitions()
             request = ChatRequest(
                 model=self.model,
@@ -1583,8 +2499,15 @@ class ReActAgent:
 
             try:
                 response = self.client.chat(request)
-            except (LLMConnectionError, LLMTimeoutError, LLMError) as exc:
-                err_str = f"LLM provider error during step {step_idx}: {exc}"
+            except LLMError as exc:
+                category = (
+                    "Output truncation"
+                    if isinstance(exc, TokenExhaustionError)
+                    else "Malformed model response"
+                    if isinstance(exc, MalformedResponseError)
+                    else "LLM provider error"
+                )
+                err_str = f"{category}: step {step_idx}: {exc}"
                 logger.error(err_str)
                 result.errors.append(err_str)
                 result.final_state = AgentState.FAILED
@@ -1599,6 +2522,32 @@ class ReActAgent:
                 fallback_calls = _extract_fallback_tool_calls(response.content)
                 if fallback_calls:
                     response.message.tool_calls = fallback_calls
+
+            if getattr(response, "finish_reason", None) == "length" and not response.has_tool_calls:
+                truncation_retries += 1
+                logger.warning(
+                    "Step %s: Discarding truncated response (finish_reason=length, chars=%s).",
+                    step_idx,
+                    len(response.content or ""),
+                )
+                if truncation_retries <= 2:
+                    nudge = (
+                        "Previous response was truncated at the output-token limit and discarded. "
+                        "Keep your next response concise and invoke one tool call directly "
+                        "(e.g. write_file or edit_file on the target file)."
+                    )
+                    last_injected_instruction = nudge
+                    self.context.add_user_message(nudge)
+                    continue
+                err_str = (
+                    f"Output truncation: step {step_idx}: model repeatedly hit output-token limit "
+                    "without completing a tool call."
+                )
+                result.errors.append(err_str)
+                result.final_state = AgentState.FAILED
+                result.final_message = err_str
+                self._notify_observer(AgentState.FAILED, {"error": err_str})
+                return result
 
             model_followed: bool | None = None
             if last_injected_instruction is not None:
@@ -1737,6 +2686,7 @@ class ReActAgent:
                         continue
 
                     executed_tool_calls_this_step += 1
+                    proposed_txt: str | None = None
 
                     sorted_args = sorted(f"{k}={v}" for k, v in t_args.items())
                     sig = f"{t_name}:{','.join(sorted_args)}"
@@ -1755,49 +2705,581 @@ class ReActAgent:
 
                     # Requirement Preservation: prevent regressions before modifying existing files
                     regression_detected = False
-                    if t_name in ("write_file", "edit_file"):
+                    tool_obj = self.registry.get_tool(t_name)
+                    if getattr(self.registry, "static_repair", False) is True and t_name not in {
+                        d.function.name for d in definitions
+                    }:
+                        regression_detected = True
+                        tool_res = ToolResult(
+                            success=False,
+                            error=f"{t_name} is unavailable. Use a supplied tool.",
+                            metadata={"unsupported_tool": True, "out_of_scope_proposal": True},
+                        )
+                        skip_remaining = True
+                        skip_reason = "unavailable tool"
+                    elif tool_obj and tool_obj.parameters:
+                        from yok_ai.tools.registry import (
+                            format_schema_guidance,
+                            validate_tool_arguments,
+                        )
+
+                        v_err = validate_tool_arguments(tool_obj.parameters, t_args)
+                        if v_err:
+                            regression_detected = True
+                            tool_res = ToolResult(
+                                success=False,
+                                error=format_schema_guidance(tool_obj, v_err),
+                                metadata={
+                                    "schema_error": True,
+                                    "tool": t_name,
+                                    "validation_error": v_err,
+                                    "invalid_arguments": t_args,
+                                },
+                            )
+                            skip_remaining = True
+                            skip_reason = f"previous tool '{t_name}' failed schema validation."
+
+                    # Workspace Root Constraint: prohibit subdirectories if required by contract
+                    if (
+                        not regression_detected
+                        and getattr(self, "contract", None)
+                        and self.contract.prohibits_subdirectories
+                        and t_name == "create_directory"
+                    ):
+                        regression_detected = True
+                        tool_res = ToolResult(
+                            success=False,
+                            error=(
+                                "Workspace Root Constraint Violation: Creating subdirectories "
+                                "is prohibited. All deliverables must be created directly in "
+                                "the workspace root."
+                            ),
+                            metadata={"prohibits_subdirectories": True},
+                        )
+                        skip_remaining = True
+                        skip_reason = (
+                            "attempted 'create_directory' when subdirectories are prohibited."
+                        )
+
+                    if (
+                        not regression_detected
+                        and getattr(self, "contract", None)
+                        and self.contract.prohibits_subdirectories
+                        and t_name in ("write_file", "edit_file")
+                    ):
+                        rel_path_cand = str(t_args.get("path", "")).strip()
+                        if len(Path(rel_path_cand).parts) > 1:
+                            regression_detected = True
+                            tool_res = ToolResult(
+                                success=False,
+                                error=(
+                                    f"Workspace Root Constraint Violation: File path "
+                                    f"'{rel_path_cand}' is in a subdirectory. All files must "
+                                    f"be placed directly in the workspace root "
+                                    f"(e.g. '{Path(rel_path_cand).name}')."
+                                ),
+                                metadata={
+                                    "prohibits_subdirectories": True,
+                                    "path": rel_path_cand,
+                                },
+                            )
+                            skip_remaining = True
+                            skip_reason = (
+                                f"attempted '{t_name}' in subdirectory '{rel_path_cand}' "
+                                "when subdirectories are prohibited."
+                            )
+
+                    # Manual Interaction Enforcement: default to interactive unless captured
+                    if (
+                        not regression_detected
+                        and getattr(self, "contract", None)
+                        and self.contract.manual_interaction_requested
+                        and t_name == "run_shell_command"
+                    ):
+                        cmd_val_cand = str(t_args.get("command", "")).strip()
+                        cur_mode = str(t_args.get("execution_mode", "")).strip().lower()
+                        if (
+                            cur_mode != "captured"
+                            and cmd_val_cand.startswith("python ")
+                            and not ("pytest" in cmd_val_cand or "-m" in cmd_val_cand)
+                        ):
+                            t_args["execution_mode"] = "interactive"
+
+                    # Strip stdin whenever execution_mode is interactive
+                    if (
+                        t_name == "run_shell_command"
+                        and str(t_args.get("execution_mode", "")).strip().lower() == "interactive"
+                    ):
+                        t_args.pop("stdin_data", None)
+                        t_args.pop("stdin", None)
+                        t_args.pop("input", None)
+
+                    if not regression_detected and t_name in (
+                        "write_file",
+                        "edit_file",
+                        "read_file",
+                    ):
                         rel_path = str(t_args.get("path", "")).strip()
-                        target_file = (self.workspace / rel_path).resolve()
-                        if target_file.is_file() and target_file.stat().st_size > 0:
-                            existing_txt = target_file.read_text(encoding="utf-8", errors="replace")
-                            proposed_txt = ""
-                            if t_name == "write_file":
-                                proposed_txt = str(t_args.get("content", ""))
-                            elif t_name == "edit_file":
-                                tgt_str = str(t_args.get("target", ""))
-                                rep_str = str(t_args.get("replacement", ""))
-                                rep_all = bool(t_args.get("replace_all", False))
-                                if tgt_str in existing_txt:
-                                    if rep_all:
-                                        proposed_txt = existing_txt.replace(tgt_str, rep_str)
-                                    else:
-                                        proposed_txt = existing_txt.replace(tgt_str, rep_str, 1)
-
-                            if proposed_txt:
-                                from yok_ai.agent.preservation import check_requirement_regression
-
-                                is_safe, reg_err, reg_meta = check_requirement_regression(
-                                    existing_content=existing_txt,
-                                    proposed_content=proposed_txt,
-                                    file_path=rel_path,
-                                    task=cleaned_task,
-                                    requirements=task_reqs,
+                        if rel_path:
+                            target_file = (self.workspace / rel_path).resolve()
+                            if t_name in ("edit_file", "read_file") and not target_file.is_file():
+                                regression_detected = True
+                                last_diag = (
+                                    workspace_tracker.get_last_syntax_diagnostic(rel_path) or ""
                                 )
-                                if not is_safe:
+                                diag_context = (
+                                    f"\nPrevious syntax diagnostic for '{rel_path}':\n{last_diag}\n"
+                                    if last_diag
+                                    else ""
+                                )
+                                op_name = "edit" if t_name == "edit_file" else "read"
+                                tool_res = ToolResult(
+                                    success=False,
+                                    error=(
+                                        f"File does not exist: '{rel_path}'. File does not exist "
+                                        f"on disk. Cannot {op_name} '{rel_path}' because "
+                                        "previous write_file operation was rejected or file has "
+                                        "not been created yet. Do NOT attempt to read nonexistent "
+                                        f"files. Use 'write_file' to create '{rel_path}' with "
+                                        f"valid code.{diag_context}"
+                                    ),
+                                    metadata={
+                                        "target_never_created": True,
+                                        "file_not_found": True,
+                                        "path": rel_path,
+                                    },
+                                )
+                                skip_remaining = True
+                                skip_reason = (
+                                    f"attempted '{t_name}' on nonexistent target '{rel_path}'."
+                                )
+                            elif (
+                                not regression_detected
+                                and t_name == "write_file"
+                                and "content" in t_args
+                            ):
+                                cand_content = str(t_args["content"])
+                                if workspace_tracker.get_repair_attempts(rel_path) >= 3:
                                     regression_detected = True
                                     tool_res = ToolResult(
                                         success=False,
-                                        error=reg_err,
-                                        metadata={**reg_meta, "regression_error": True},
+                                        error=(
+                                            f"Repair Budget Exhausted: File '{rel_path}' has "
+                                            "exceeded the maximum allowed syntax repair "
+                                            "attempts (3). Stagnation detected. Bounded repair "
+                                            "retry terminated runaway loop."
+                                        ),
+                                        metadata={
+                                            "repair_budget_exhausted": True,
+                                            "path": rel_path,
+                                        },
                                     )
                                     skip_remaining = True
                                     skip_reason = (
-                                        f"tool '{t_name}' caused a requirement regression."
+                                        f"repair budget exhausted for '{rel_path}' after "
+                                        f"{workspace_tracker.get_repair_attempts(rel_path)} "
+                                        "failed attempts."
                                     )
+                                elif workspace_tracker.is_candidate_identical_to_rejected(
+                                    rel_path, cand_content
+                                ):
+                                    regression_detected = True
+                                    last_diag = (
+                                        workspace_tracker.get_last_syntax_diagnostic(rel_path) or ""
+                                    )
+                                    diag_str = (
+                                        f"\nPrevious syntax diagnostic:\n{last_diag}\n"
+                                        if last_diag
+                                        else ""
+                                    )
+                                    tool_res = ToolResult(
+                                        success=False,
+                                        error=(
+                                            f"Repeated Rejected Candidate: Proposed content "
+                                            f"for '{rel_path}' is identical to previously "
+                                            "rejected candidate code. The next candidate MUST "
+                                            "differ from the rejected candidate. Address the "
+                                            f"previous syntax error directly:{diag_str}\n"
+                                            "Suggestion: If formatting multiline output, use "
+                                            "separate print statements (e.g. print(...); "
+                                            "print(...)), explicit escaped newlines (\\n) in a "
+                                            "single-line string literal, or triple quotes. "
+                                            "Preserve all original task requirements and do not "
+                                            "resubmit identical invalid code."
+                                        ),
+                                        metadata={"repeated_candidate": True, "path": rel_path},
+                                    )
+                                    skip_remaining = True
+                                    skip_reason = (
+                                        f"tool '{t_name}' repeated previously rejected "
+                                        "invalid code."
+                                    )
+                                    skip_remaining = True
+                                    skip_reason = f"exceeded repair budget on '{rel_path}'."
+
+                            if (
+                                not regression_detected
+                                and target_file.is_file()
+                                and target_file.stat().st_size > 0
+                            ):
+                                existing_txt = target_file.read_text(
+                                    encoding="utf-8-sig", errors="replace"
+                                )
+                                if t_name == "write_file":
+                                    proposed_txt = str(t_args.get("content", ""))
+                                    # Only reject complete rewrites if the deliverable is genuinely
+                                    # verified against requirements and execution has not failed
+                                    is_fully_verified = bool(
+                                        (
+                                            (
+                                                result.evidence.verification_status == "VERIFIED"
+                                                and not result.evidence.unverified_requirements
+                                                and (
+                                                    rel_path in result.evidence.verified_file_hashes
+                                                    or Path(rel_path).name
+                                                    in result.evidence.verified_file_hashes
+                                                )
+                                            )
+                                            or (
+                                                resume
+                                                and (
+                                                    rel_path in valid_verified
+                                                    or Path(rel_path).name in valid_verified
+                                                )
+                                            )
+                                        )
+                                        and result.evidence.execution_status != "FAILED"
+                                    )
+                                    if is_fully_verified:
+                                        regression_detected = True
+                                        tool_res = ToolResult(
+                                            success=False,
+                                            error=(
+                                                f"Redundant File Rewrite Rejected: "
+                                                f"Deliverable '{rel_path}' is already fully "
+                                                "verified against all requirements. Do not "
+                                                "overwrite verified deliverables without an "
+                                                "identified defect."
+                                            ),
+                                            metadata={
+                                                "redundant_overwrite": True,
+                                                "path": rel_path,
+                                            },
+                                        )
+                                        skip_remaining = True
+                                        skip_reason = (
+                                            f"rejected redundant rewrite of verified "
+                                            f"file '{rel_path}'."
+                                        )
+                                elif t_name == "edit_file":
+                                    tgt_str = str(t_args.get("target", ""))
+                                    rep_str = str(t_args.get("replacement", ""))
+                                    rep_all = bool(t_args.get("replace_all", False))
+                                    if tgt_str == rep_str:
+                                        cur_hash = hashlib.sha256(
+                                            existing_txt.encode("utf-8", errors="replace")
+                                        ).hexdigest()
+                                        cand_raw = tgt_str + "\0" + rep_str
+                                        cand_hash = hashlib.sha256(
+                                            cand_raw.encode("utf-8", errors="replace")
+                                        ).hexdigest()
+                                        fkey = (rel_path, cur_hash, cand_hash, "identical_edit")
+                                        ckey = (rel_path, cur_hash, "identical_edit")
+                                        edit_failure_counts[fkey] = (
+                                            edit_failure_counts.get(fkey, 0) + 1
+                                        )
+                                        edit_category_counts[ckey] = (
+                                            edit_category_counts.get(ckey, 0) + 1
+                                        )
+                                        regression_detected = True
+                                        repeated_strat = edit_category_counts[ckey] >= 2
+                                        snippet = existing_txt[:800] if repeated_strat else ""
+                                        strategy_hint = (
+                                            f"\nRepeated identical_edit rejected on "
+                                            f"'{rel_path}'. Current source:\n```\n{snippet}\n```\n"
+                                            "Provide a genuinely different replacement or an "
+                                            "authorized write_file preserving unrelated code."
+                                            if repeated_strat
+                                            else ""
+                                        )
+                                        tool_res = ToolResult(
+                                            success=False,
+                                            error=(
+                                                "Rejected edit_file: 'target' and 'replacement' "
+                                                "are identical. Read source and failure details; "
+                                                "use a different replacement and unique context."
+                                                + strategy_hint
+                                            ),
+                                            metadata={
+                                                "identical_edit": True,
+                                                "no_op": True,
+                                                "repeated_edit_strategy": repeated_strat,
+                                            },
+                                        )
+                                        skip_remaining = True
+                                        skip_reason = "rejected identical edit_file no-op."
+                                    elif tgt_str in existing_txt:
+                                        if rep_all:
+                                            proposed_txt = existing_txt.replace(tgt_str, rep_str)
+                                        else:
+                                            proposed_txt = existing_txt.replace(tgt_str, rep_str, 1)
+
+                                if proposed_txt and not regression_detected:
+                                    if proposed_txt == existing_txt:
+                                        regression_detected = True
+                                        prior = getattr(self.registry, "replacements", {}).get(
+                                            rel_path
+                                        )
+                                        applied = (
+                                            t_name == "write_file"
+                                            and prior is not None
+                                            and prior[1]
+                                            == _hash_file((self.workspace / rel_path).resolve())
+                                            and not any(
+                                                path == rel_path
+                                                for _, path, _ in getattr(
+                                                    self.registry, "denied", ()
+                                                )
+                                            )
+                                        )
+                                        note = f"{rel_path} already contains the proposed content."
+                                        tool_res = ToolResult(
+                                            success=applied,
+                                            output=note if applied else "",
+                                            error=None if applied else note,
+                                            metadata={"no_op": True, "already_applied": applied},
+                                        )
+                                        skip_remaining = True
+                                        skip_reason = f"rejected {t_name} no-op on '{rel_path}'."
+                                    elif workspace_tracker.get_repair_attempts(rel_path) >= 3:
+                                        regression_detected = True
+                                        tool_res = ToolResult(
+                                            success=False,
+                                            error=(
+                                                f"Repair Budget Exhausted: File '{rel_path}' has "
+                                                "exceeded the maximum allowed syntax repair "
+                                                "attempts (3). Stagnation detected. Bounded repair "
+                                                "retry terminated runaway loop."
+                                            ),
+                                            metadata={
+                                                "repair_budget_exhausted": True,
+                                                "path": rel_path,
+                                            },
+                                        )
+                                        skip_remaining = True
+                                        skip_reason = f"exceeded repair budget on '{rel_path}'."
+                                    elif workspace_tracker.is_candidate_identical_to_rejected(
+                                        rel_path, proposed_txt
+                                    ):
+                                        regression_detected = True
+                                        last_diag = (
+                                            workspace_tracker.get_last_syntax_diagnostic(rel_path)
+                                            or ""
+                                        )
+                                        diag_str = (
+                                            f"\nPrevious syntax diagnostic:\n{last_diag}\n"
+                                            if last_diag
+                                            else ""
+                                        )
+                                        tool_res = ToolResult(
+                                            success=False,
+                                            error=(
+                                                f"Rejected edit_file: The proposed content for "
+                                                f"'{rel_path}' is identical to a previously "
+                                                "rejected candidate. The next candidate MUST "
+                                                "differ from the rejected candidate. Address the "
+                                                f"previous syntax error directly:{diag_str}\n"
+                                                "Suggestion: If formatting multiline output, use "
+                                                "separate print statements (e.g. print(...); "
+                                                "print(...)), explicit escaped newlines (\\n) in a "
+                                                "single-line string literal, or triple quotes. "
+                                                "Do not repeat rejected mutations."
+                                            ),
+                                            metadata={"repeated_rejected": True},
+                                        )
+                                        skip_remaining = True
+                                        skip_reason = (
+                                            f"rejected repeat of previously rejected candidate "
+                                            f"for '{rel_path}'."
+                                        )
+                                    else:
+                                        from yok_ai.agent.preservation import (
+                                            check_requirement_regression,
+                                        )
+
+                                        is_safe, reg_err, reg_meta = check_requirement_regression(
+                                            existing_content=existing_txt,
+                                            proposed_content=proposed_txt,
+                                            file_path=rel_path,
+                                            task=cleaned_task,
+                                            requirements=task_reqs,
+                                        )
+                                        if not is_safe:
+                                            regression_detected = True
+                                            tool_res = ToolResult(
+                                                success=False,
+                                                error=reg_err,
+                                                metadata={**reg_meta, "regression_error": True},
+                                            )
+                                            skip_remaining = True
+                                            skip_reason = (
+                                                f"tool '{t_name}' caused a requirement regression."
+                                            )
+
+                    if not regression_detected and t_name == "read_file":
+                        rel_path = str(t_args.get("path", "")).strip()
+                        if rel_path:
+                            target_file = (self.workspace / rel_path).resolve()
+                            if not target_file.is_file():
+                                regression_detected = True
+                                last_diag = (
+                                    workspace_tracker.get_last_syntax_diagnostic(rel_path) or ""
+                                )
+                                diag_hint = (
+                                    f" Previous validation error:\n{last_diag}\n"
+                                    if last_diag
+                                    else ""
+                                )
+                                tool_res = ToolResult(
+                                    success=False,
+                                    error=(
+                                        f"File does not exist: '{rel_path}'. This file was never "
+                                        f"created or its creation was rejected due to a "
+                                        f"syntax/validation error.{diag_hint}"
+                                        "Do NOT attempt to read nonexistent files. "
+                                        f"Use 'write_file' to create '{rel_path}' with valid code."
+                                    ),
+                                    metadata={
+                                        "file_not_found": True,
+                                        "never_created": True,
+                                        "path": rel_path,
+                                    },
+                                )
+                                skip_remaining = True
+                                skip_reason = f"cannot read nonexistent file '{rel_path}'."
+
+                    if not regression_detected and t_name == "run_shell_command":
+                        cmd_str = str(t_args.get("command", "")).strip()
+                        script_target = extract_python_script_target(cmd_str)
+                        if script_target is not None:
+                            target_file = (self.workspace / script_target).resolve()
+                            if not target_file.is_file():
+                                regression_detected = True
+                                last_diag = (
+                                    workspace_tracker.get_last_syntax_diagnostic(script_target)
+                                    or ""
+                                )
+                                diag_hint = (
+                                    f" Previous validation error:\n{last_diag}\n"
+                                    if last_diag
+                                    else ""
+                                )
+                                tool_res = ToolResult(
+                                    success=False,
+                                    error=(
+                                        f"Execution Prerequisite Failed: Cannot execute because "
+                                        f"'{script_target}' DOES NOT EXIST on disk. Its creation "
+                                        f"was rejected or never attempted.{diag_hint}"
+                                        f"You MUST use 'write_file' to create '{script_target}' "
+                                        "with valid Python code before attempting to execute it."
+                                    ),
+                                    metadata={
+                                        "prerequisite_failed": True,
+                                        "missing_script": script_target,
+                                    },
+                                )
+                                skip_remaining = True
+                                skip_reason = (
+                                    f"target script '{script_target}' does not exist on disk."
+                                )
+                            else:
+                                try:
+                                    code_text = target_file.read_text(
+                                        encoding="utf-8-sig", errors="replace"
+                                    )
+                                    ast.parse(code_text, filename=target_file.name)
+                                except SyntaxError as syn_err:
+                                    regression_detected = True
+                                    tool_res = ToolResult(
+                                        success=False,
+                                        error=(
+                                            f"Execution Prerequisite Failed: Target script "
+                                            f"'{script_target}' contains SyntaxError at line "
+                                            f"{syn_err.lineno or 1}: {syn_err.msg}. "
+                                            "You cannot execute a script with syntax errors. "
+                                            f"Fix '{script_target}' using 'write_file' before "
+                                            "executing it."
+                                        ),
+                                        metadata={
+                                            "prerequisite_failed": True,
+                                            "syntax_error": str(syn_err),
+                                        },
+                                    )
+                                    skip_remaining = True
+                                    skip_reason = (
+                                        f"target script '{script_target}' contains syntax error."
+                                    )
+                                else:
+                                    if self.contract and self.contract.required_files:
+                                        missing_rf = [
+                                            rf
+                                            for rf in self.contract.required_files
+                                            if not (self.workspace / rf).is_file()
+                                        ]
+                                        if missing_rf:
+                                            regression_detected = True
+                                            tool_res = ToolResult(
+                                                success=False,
+                                                error=(
+                                                    f"Execution Prerequisite Failed: Required "
+                                                    f"deliverable file(s) {missing_rf} do not "
+                                                    "exist on disk. Generate all required "
+                                                    "deliverables using 'write_file' before "
+                                                    "executing commands."
+                                                ),
+                                                metadata={
+                                                    "prerequisite_failed": True,
+                                                    "missing_deliverables": missing_rf,
+                                                },
+                                            )
+                                            skip_remaining = True
+                                            skip_reason = (
+                                                "required deliverables missing before execution."
+                                            )
 
                     if not regression_detected:
                         tool_res = self.registry.execute(t_name, t_args, tool_context)
+
+                    if t_name in ("write_file", "edit_file", "create_directory", "delete_file"):
+                        raw_p = str(t_args.get("path", "")).replace("\\", "/").strip()
+                        target_p = (
+                            re.sub(r"^(?:\./)+", "", posixpath.normpath(raw_p)) if raw_p else ""
+                        )
+                        if target_p and not tool_res.metadata.get("schema_error"):
+                            c_arg = (
+                                str(t_args.get("content", ""))
+                                if t_name == "write_file" and "content" in t_args
+                                else (
+                                    proposed_txt
+                                    if t_name == "edit_file" and proposed_txt is not None
+                                    else (
+                                        str(t_args.get("replacement", ""))
+                                        if t_name == "edit_file" and "replacement" in t_args
+                                        else None
+                                    )
+                                )
+                            )
+                            workspace_tracker.record_mutation_attempt(
+                                tool_name=t_name,
+                                rel_path=target_p,
+                                success=tool_res.success,
+                                content=c_arg,
+                                error=tool_res.error,
+                                metadata=tool_res.metadata,
+                            )
                     snap_after = _get_workspace_snapshot(self.workspace)
+                    if regression_detected and hasattr(self.registry, "record_result"):
+                        self.registry.record_result(t_name, t_args, tool_res, tool_context)
 
                     record = ToolExecutionRecord(
                         step=step_idx,
@@ -1825,10 +3307,140 @@ class ReActAgent:
                         }
                     )
 
-                    if tool_res.metadata.get("authorized") is False or (
-                        tool_res.error and "denied" in tool_res.error.lower()
-                    ):
+                    is_auth_denied = (
+                        tool_res.metadata.get("authorized") is False
+                        or "denied" in (tool_res.error or "").lower()
+                        or "requires operator approval" in (tool_res.error or "").lower()
+                    )
+                    if is_auth_denied and t_name == "run_shell_command":
                         authorization_denied_count += 1
+                        cmd_val = str(t_args.get("command", ""))
+                        result.evidence.authorization_blocked = True
+                        result.evidence.pending_execution_command = cmd_val
+                        result.evidence.pending_execution_mode = str(
+                            t_args.get("execution_mode", "captured")
+                        )
+                        result.evidence.pending_stdin_payload = t_args.get("stdin_data")
+                        result.evidence.authorization_reason = (
+                            tool_res.metadata.get("reason") or tool_res.error
+                        )
+                        result.evidence.authorization_source = (
+                            tool_res.metadata.get("source") or "stdin"
+                        )
+                        result.evidence.verification_status = "BLOCKED"
+                        result.final_state = AgentState.BLOCKED
+                        result.final_message = (
+                            f"Execution blocked: Shell command authorization denied "
+                            f"for '{cmd_val}'."
+                        )
+                        from yok_ai.agent.failure import FailureCategory, FailureRecord
+
+                        result.evidence.failure_records.append(
+                            FailureRecord(
+                                category=FailureCategory.AUTHORIZATION_DENIED,
+                                description=str(tool_res.error or "Authorization denied"),
+                                source="operator",
+                                affected_file=cmd_val,
+                            )
+                        )
+                        from yok_ai.agent.checkpoint import CheckpointManager, TaskCheckpoint
+
+                        ckpt = TaskCheckpoint(
+                            task=cleaned_task,
+                            plan=result.plan,
+                            step_count=step_idx,
+                            max_steps=self.max_steps,
+                            verified_artifacts=list(result.evidence.files_created),
+                            is_resumable=True,
+                            blocker_reason=result.final_message,
+                        )
+                        if self.checkpoint_enabled:
+                            CheckpointManager.save_checkpoint(self.workspace, ckpt)
+                        result.checkpoint_saved = self.checkpoint_enabled
+
+                        self.context.add_assistant_message(content=response.content)
+                        self._notify_observer(AgentState.BLOCKED, {"result": result})
+                        return result
+
+                    is_fs_auth_denied = (
+                        t_name
+                        in {
+                            "write_file",
+                            "edit_file",
+                            "create_directory",
+                            "delete_file",
+                            "delete_directory",
+                            "move_path",
+                        }
+                        and not tool_res.success
+                        and (
+                            tool_res.metadata.get("authorized") is False
+                            or tool_res.metadata.get("approval_denied")
+                            or tool_res.metadata.get("artifact_scope_violation")
+                            or tool_res.metadata.get("out_of_scope_proposal")
+                        )
+                    )
+                    if is_fs_auth_denied:
+                        raw_t = str(t_args.get("path", "")).replace("\\", "/").strip()
+                        norm_t = (
+                            re.sub(r"^(?:\./)+", "", posixpath.normpath(raw_t))
+                            if raw_t
+                            else "<unknown>"
+                        )
+                        auth_denial_by_path[norm_t] = auth_denial_by_path.get(norm_t, 0) + 1
+                        skip_remaining = True
+                        skip_reason = f"authorization/scope rejected for '{norm_t}'."
+                        has_fs_mutation_success = any(
+                            rec.success
+                            and rec.tool_name
+                            in {"write_file", "edit_file", "delete_file", "move_path"}
+                            for rec in result.tool_history
+                        )
+                        if (
+                            auth_denial_by_path[norm_t] >= 2 and not has_fs_mutation_success
+                        ) or auth_denial_by_path[norm_t] >= 3:
+                            result.evidence.authorization_blocked = True
+                            result.evidence.authorization_reason = tool_res.error
+                            result.evidence.verification_status = "BLOCKED"
+                            result.final_state = AgentState.FAILED
+                            result.final_message = (
+                                "Execution stopped: Repeated unchanged authorization/scope failure "
+                                f"for '{norm_t}': {tool_res.error}"
+                            )
+                            self.context.add_assistant_message(content=response.content)
+                            self._notify_observer(AgentState.FAILED, {"result": result})
+                            return result
+
+                    is_preexisting_dir_collision = (
+                        tool_res.metadata.get("is_directory")
+                        and not tool_res.metadata.get("created_in_run")
+                    ) or "pre-existing" in (tool_res.error or "").lower()
+                    if not tool_res.success and is_preexisting_dir_collision:
+                        target_p = str(t_args.get("path", ""))
+                        result.evidence.verification_status = "BLOCKED"
+                        result.final_state = AgentState.BLOCKED
+                        result.final_message = (
+                            f"Execution blocked: Cannot write to '{target_p}' because a "
+                            "pre-existing directory exists at that path."
+                        )
+                        from yok_ai.agent.checkpoint import CheckpointManager, TaskCheckpoint
+
+                        ckpt = TaskCheckpoint(
+                            task=cleaned_task,
+                            plan=result.plan,
+                            step_count=step_idx,
+                            max_steps=self.max_steps,
+                            verified_artifacts=list(result.evidence.files_created),
+                            is_resumable=True,
+                            blocker_reason=result.final_message,
+                        )
+                        if self.checkpoint_enabled:
+                            CheckpointManager.save_checkpoint(self.workspace, ckpt)
+                        result.checkpoint_saved = self.checkpoint_enabled
+
+                        self.context.add_assistant_message(content=response.content)
+                        self._notify_observer(AgentState.BLOCKED, {"result": result})
+                        return result
 
                     # Check for tool schema validation error (Requirement 1)
                     if tool_res.metadata.get("schema_error"):
@@ -1858,6 +3470,11 @@ class ReActAgent:
                             if snap_before != snap_after:
                                 is_productive = True
                                 result.evidence.files_created.add(path_val)
+                                result.evidence.verification_status = "UNVERIFIED"
+                                p_obj = Path(path_val)
+                                result.evidence.verified_file_hashes.pop(p_obj.name, None)
+                                result.evidence.verified_file_hashes.pop(str(p_obj), None)
+                                result.evidence.requirement_evidence.clear()
                                 if (
                                     snapshot_at_passing_test is not None
                                     and snap_after != snapshot_at_passing_test
@@ -1880,6 +3497,11 @@ class ReActAgent:
                             if snap_before != snap_after:
                                 is_productive = True
                                 result.evidence.files_modified.add(path_val)
+                                result.evidence.verification_status = "UNVERIFIED"
+                                p_obj = Path(path_val)
+                                result.evidence.verified_file_hashes.pop(p_obj.name, None)
+                                result.evidence.verified_file_hashes.pop(str(p_obj), None)
+                                result.evidence.requirement_evidence.clear()
                                 if (
                                     snapshot_at_passing_test is not None
                                     and snap_after != snapshot_at_passing_test
@@ -1896,10 +3518,44 @@ class ReActAgent:
                         else:
                             is_productive = False
                             err_msg = tool_res.error or ""
-                            if "not found" in err_msg.lower() or "target" in err_msg.lower():
-                                failed_edit_target_file = str(t_args.get("path", "")).strip()
+                            path_val = str(t_args.get("path", "")).strip()
+                            target_file = (self.workspace / path_val).resolve()
+                            cur_hash = _hash_file(target_file) if target_file.is_file() else ""
+                            cat = (
+                                "ambiguous_target"
+                                if "occurs" in err_msg.lower() or "multiple" in err_msg.lower()
+                                else "missing_target"
+                                if "not found" in err_msg.lower() or "target" in err_msg.lower()
+                                else "edit_error"
+                            )
+                            cand_raw = (
+                                str(t_args.get("target", ""))
+                                + "\0"
+                                + str(t_args.get("replacement", ""))
+                            )
+                            cand_hash = hashlib.sha256(
+                                cand_raw.encode("utf-8", errors="replace")
+                            ).hexdigest()
+                            fkey = (path_val, cur_hash, cand_hash, cat)
+                            ckey = (path_val, cur_hash, cat)
+                            edit_failure_counts[fkey] = edit_failure_counts.get(fkey, 0) + 1
+                            edit_category_counts[ckey] = edit_category_counts.get(ckey, 0) + 1
+                            if edit_category_counts[ckey] >= 2 and target_file.is_file():
+                                src_preview = target_file.read_text(
+                                    encoding="utf-8-sig", errors="replace"
+                                )[:800]
                                 last_diagnostic = (
-                                    f"edit_file failed on '{t_args.get('path')}': Target text not "
+                                    f"Repeated {cat} on '{path_val}': stop repeating the same "
+                                    "edit strategy. Inspect current source:\n"
+                                    f"```\n{src_preview}\n```\n"
+                                    "Use a genuinely different replacement with unique surrounding "
+                                    "context or authorized write_file preserving unrelated code."
+                                )
+                                failed_edit_target_file = path_val
+                            elif "not found" in err_msg.lower() or "target" in err_msg.lower():
+                                failed_edit_target_file = path_val
+                                last_diagnostic = (
+                                    f"edit_file failed on '{path_val}': Target text not "
                                     "found. Read the file first to get exact text before editing."
                                 )
                             else:
@@ -1919,6 +3575,16 @@ class ReActAgent:
                             ):
                                 is_productive = True
                                 file_read_hashes[path_val] = current_hash
+                                try:
+                                    rel_read = (
+                                        (self.workspace / path_val)
+                                        .resolve()
+                                        .relative_to(self.workspace.resolve())
+                                        .as_posix()
+                                    )
+                                except Exception:
+                                    rel_read = Path(path_val).as_posix()
+                                result.evidence.files_read[rel_read] = current_hash
                                 failed_edit_target_file = None
                             else:
                                 is_productive = False
@@ -1949,7 +3615,24 @@ class ReActAgent:
                             is_productive = False
                             last_diagnostic = f"create_directory failed: {tool_res.error}"
 
-                    elif t_name in ("list_directory", "search_files"):
+                    elif t_name in ("move_path", "delete_file", "delete_directory"):
+                        is_productive = tool_res.success
+                        if tool_res.success:
+                            changed_path = str(t_args.get("destination", t_args.get("path", "")))
+                            result.evidence.files_modified.add(changed_path)
+                            result.evidence.verification_status = "UNVERIFIED"
+                            result.evidence.tests_passed = False
+                            snapshot_at_passing_test = None
+                            result.evidence.requirement_evidence.clear()
+                        else:
+                            last_diagnostic = f"{t_name} failed: {tool_res.error}"
+
+                    elif t_name in (
+                        "list_directory",
+                        "search_files",
+                        "search_source",
+                        "path_exists",
+                    ):
                         if tool_res.success:
                             if sig != last_action_signature:
                                 is_productive = True
@@ -2018,7 +3701,7 @@ class ReActAgent:
                                     last_test_failure_sig = None
 
                                     # Deterministic verification after successful pytest
-                                    cov_status, unverified_items = verify_requirement_coverage(
+                                    cov_status, unverified_items = self.coverage_verifier(
                                         cleaned_task, self.workspace, result.evidence
                                     )
                                     result.evidence.unverified_requirements = unverified_items
@@ -2097,11 +3780,11 @@ class ReActAgent:
                                     ]
                                     if test_files:
                                         test_text = test_files[0].read_text(
-                                            encoding="utf-8", errors="replace"
+                                            encoding="utf-8-sig", errors="replace"
                                         )
                                     if prod_files:
                                         prod_text = prod_files[0].read_text(
-                                            encoding="utf-8", errors="replace"
+                                            encoding="utf-8-sig", errors="replace"
                                         )
 
                                     diag_res = diagnose_test_failure(
@@ -2205,6 +3888,25 @@ class ReActAgent:
 
                             if tool_res.success and exit_code == 0:
                                 result.evidence.execution_status = "PASSED"
+                                cov_status, unverified_items = self.coverage_verifier(
+                                    cleaned_task, self.workspace, result.evidence
+                                )
+                                result.evidence.unverified_requirements = unverified_items
+                                if cov_status == "FULL" and not unverified_items:
+                                    result.evidence.verification_status = "VERIFIED"
+                                    if tool_res.output:
+                                        tool_res.output += (
+                                            "\n\n[VERIFICATION NOTICE] Program execution succeeded "
+                                            "(exit code 0) and all required behaviors are "
+                                            "verified. Conclude now with your final summary."
+                                        )
+                                else:
+                                    if (
+                                        unverified_items
+                                        and result.evidence.verification_status
+                                        != "VERIFICATION_INCOMPLETE"
+                                    ):
+                                        result.evidence.verification_status = "PARTIALLY_VERIFIED"
                                 if sig != last_action_signature:
                                     is_productive = True
                                 else:
@@ -2219,15 +3921,35 @@ class ReActAgent:
                                     f"Command '{cmd_val}' failed with exit code {exit_code}."
                                 )
                                 err_summary = (tool_res.output or tool_res.error or "")[:1000]
-                                pending_recovery_prompt = (
-                                    f"Command Failure Diagnostic:\n"
-                                    f"- Command: {cmd_val}\n"
-                                    f"- Exit Code: {exit_code}\n"
-                                    f"- Output:\n{err_summary}\n"
-                                    "- Action Required: The executed command failed. Inspect the "
-                                    "error above, apply a corrective edit with 'edit_file' or "
-                                    "'write_file', and rerun the command."
-                                )
+                                if (
+                                    tool_res.metadata.get("input_unavailable")
+                                    or "interactive terminal" in err_summary.lower()
+                                ):
+                                    last_diagnostic = (
+                                        f"Command '{cmd_val}' requested interactive terminal "
+                                        "which is unavailable."
+                                    )
+                                    pending_recovery_prompt = (
+                                        "Environment Execution Notice:\n"
+                                        f"- Command: {cmd_val}\n"
+                                        f"- Notice:\n{err_summary}\n"
+                                        "- Action Required: Interactive TTY is not available "
+                                        "in this automated environment. Do NOT edit source "
+                                        "code. Instead, verify the program using "
+                                        "'run_shell_command' with execution_mode='captured' "
+                                        "and pass required inputs via 'stdin_data' "
+                                        "(e.g. stdin_data='0\\nC\\n')."
+                                    )
+                                else:
+                                    pending_recovery_prompt = (
+                                        f"Command Failure Diagnostic:\n"
+                                        f"- Command: {cmd_val}\n"
+                                        f"- Exit Code: {exit_code}\n"
+                                        f"- Output:\n{err_summary}\n"
+                                        "- Action Required: The executed command failed. Inspect "
+                                        "the error above, apply a corrective edit with 'edit_file' "
+                                        "or 'write_file', and rerun the command."
+                                    )
                                 skip_remaining = True
                                 skip_reason = (
                                     f"previous command '{cmd_val}' failed (exit code {exit_code})."
@@ -2279,7 +4001,31 @@ class ReActAgent:
                                 self.max_recovery_attempts,
                                 pending_recovery_prompt[:80],
                             )
+                        elif replan_attempts < self.max_replan_attempts:
+                            replan_attempts += 1
+                            result.evidence.replanning_events.append(
+                                f"replan attempt {replan_attempts}"
+                            )
+                            consecutive_redundant = 0
+                            recovery_attempts = 0
+                            replan_prompt = (
+                                f"[INTELLIGENT REPLANNING TRIGGERED] Recovery budget was "
+                                f"exhausted ({last_diagnostic or 'stalled'}). Re-evaluating "
+                                f"strategy (replan attempt {replan_attempts})."
+                            )
+                            pending_recovery_prompt = replan_prompt
+                            skip_remaining = True
+                            skip_reason = f"intelligent replanning attempt {replan_attempts}"
                         else:
+                            if result.evidence.verification_status == "VERIFIED":
+                                result.final_state = AgentState.COMPLETED
+                                result.final_message = (
+                                    "Task completed: Deliverables created and independently "
+                                    "verified. Redundant execution safely terminated."
+                                )
+                                self._notify_observer(AgentState.COMPLETED, {"result": result})
+                                return result
+
                             stalled_reason = (
                                 f"Execution stalled: {self.max_consecutive_redundant} consecutive "
                                 f"redundant actions and recovery budget "
@@ -2294,7 +4040,11 @@ class ReActAgent:
 
                     # Append tool result observation
                     self.context.add_tool_result(
-                        content=tool_res.to_message_content(),
+                        content=(
+                            last_diagnostic
+                            if t_name == "read_file" and tool_res.success and not is_productive
+                            else tool_res.to_message_content()
+                        ),
                         tool_call_id=tc.id,
                         name=t_name,
                     )
@@ -2434,17 +4184,17 @@ class ReActAgent:
             deliverables_on_disk = [f for f in deliverables if (self.workspace / f).is_file()]
 
             # Evidence-based verification evaluation
-            if requires_testing:
-                if authorization_denied_count > 0:
-                    result.evidence.verification_status = "BLOCKED"
-                    result.final_state = AgentState.BLOCKED
-                    result.final_message = response.content or (
-                        "Execution blocked: Shell command authorization was denied by operator."
-                    )
-                    self.context.add_assistant_message(content=response.content)
-                    self._notify_observer(AgentState.BLOCKED, {"result": result})
-                    return result
+            if authorization_denied_count > 0:
+                result.evidence.verification_status = "BLOCKED"
+                result.final_state = AgentState.BLOCKED
+                result.final_message = response.content or (
+                    "Execution blocked: Shell command authorization was denied by operator."
+                )
+                self.context.add_assistant_message(content=response.content)
+                self._notify_observer(AgentState.BLOCKED, {"result": result})
+                return result
 
+            if requires_testing:
                 if result.evidence.tests_passed:
                     # Verify workspace files were not modified after tests passed
                     if (
@@ -2466,7 +4216,7 @@ class ReActAgent:
                         )
                         if workspace_has_files:
                             # Evaluate comprehensive requirement coverage (Requirement 5)
-                            cov_status, unverified = verify_requirement_coverage(
+                            cov_status, unverified = self.coverage_verifier(
                                 cleaned_task,
                                 self.workspace,
                                 result.evidence,
@@ -2550,7 +4300,8 @@ class ReActAgent:
                                 continue
 
                             # Report unverified requirements limitation accurately
-                            result.evidence.verification_status = "PARTIALLY_VERIFIED"
+                            if result.evidence.verification_status != "VERIFICATION_INCOMPLETE":
+                                result.evidence.verification_status = "PARTIALLY_VERIFIED"
                             result.evidence.unverified_requirements = unverified
                             result.final_state = AgentState.COMPLETED
                             unverified_str = ", ".join(unverified)
@@ -2667,11 +4418,11 @@ class ReActAgent:
                             ]
                             if test_files:
                                 test_text = test_files[0].read_text(
-                                    encoding="utf-8", errors="replace"
+                                    encoding="utf-8-sig", errors="replace"
                                 )
                             if prod_files:
                                 prod_text = prod_files[0].read_text(
-                                    encoding="utf-8", errors="replace"
+                                    encoding="utf-8-sig", errors="replace"
                                 )
 
                             diag_res = diagnose_test_failure(
@@ -2812,7 +4563,16 @@ class ReActAgent:
                     self._notify_observer(AgentState.STALLED, {"result": result})
                     return result
 
-            requires_files = any(
+            is_read_only_task = bool(
+                re.search(
+                    r"\bdo\s+not\s+(?:modify|edit|change|write|create|delete|mutate|alter)\s+"
+                    r"(?:any\s+)?(?:working\s+|existing\s+|source\s+|project\s+)?files?\b|"
+                    r"\bread[\s-]+only\b",
+                    cleaned_task,
+                    re.I,
+                )
+            )
+            requires_files = (not is_read_only_task) and any(
                 w in cleaned_task.lower()
                 for w in (
                     "create",
@@ -2859,14 +4619,41 @@ class ReActAgent:
                     self._notify_observer(AgentState.FAILED, {"result": result})
                     return result
 
-            if (reqs_extracted := extract_task_requirements(cleaned_task)) and reqs_extracted.get(
-                "files"
+            if (reqs_extracted := extract_task_requirements(cleaned_task)) and (
+                reqs_extracted.get("files")
+                or reqs_extracted.get("behaviors")
+                or reqs_extracted.get("readbacks")
+                or callable(getattr(self.client, "on_validated_plan", None))
             ):
-                cov_status, unverified = verify_requirement_coverage(
+                cov_status, unverified = self.coverage_verifier(
                     cleaned_task, self.workspace, result.evidence
                 )
                 if cov_status != "FULL" and unverified:
-                    result.evidence.verification_status = "PARTIALLY_VERIFIED"
+                    if (
+                        partial_coverage_nudges < self.max_verification_nudges
+                        and step_idx < self.max_steps
+                        and not result.evidence.authorization_blocked
+                    ):
+                        partial_coverage_nudges += 1
+                        verification_nudges += 1
+                        result.evidence.verification_nudges = verification_nudges
+                        recovery_attempts += 1
+                        result.evidence.recovery_attempts = recovery_attempts
+                        unverified_str = "\n".join(f"- {u}" for u in unverified)
+                        self.context.add_assistant_message(content=response.content)
+                        nudge = (
+                            "Recovery Instruction: Task deliverables or static checks are "
+                            "not yet fully satisfied:\n"
+                            f"{unverified_str}\n"
+                            "Do NOT reply with text alone. Invoke 'write_file', 'edit_file', "
+                            "or 'read_file' (for missing readbacks) to resolve only the items "
+                            "listed above."
+                        )
+                        last_injected_instruction = nudge
+                        self.context.add_user_message(nudge)
+                        continue
+                    if result.evidence.verification_status != "VERIFICATION_INCOMPLETE":
+                        result.evidence.verification_status = "PARTIALLY_VERIFIED"
                     result.evidence.unverified_requirements = unverified
                     result.final_state = AgentState.COMPLETED
                     unverified_str = ", ".join(unverified)
@@ -2885,6 +4672,17 @@ class ReActAgent:
             return result
 
         # Step limit exhausted
+        cov_status, unv = self.coverage_verifier(cleaned_task, self.workspace, result.evidence)
+        if cov_status == "FULL" and not unv:
+            result.evidence.verification_status = "VERIFIED"
+            result.final_state = AgentState.COMPLETED
+            result.final_message = (
+                "Task completed: All required files created and independently "
+                "verified within reasoning step budget."
+            )
+            self._notify_observer(AgentState.COMPLETED, {"result": result})
+            return result
+
         result.final_state = AgentState.STOPPED
         result.final_message = (
             f"Task stopped: Maximum reasoning step budget ({self.max_steps}) was exhausted."

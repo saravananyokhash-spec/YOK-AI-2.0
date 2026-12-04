@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 import uuid
 from typing import Any
 from urllib.parse import urljoin
@@ -19,6 +20,7 @@ from yok_ai.llm.exceptions import (
     LLMTimeoutError,
     MalformedResponseError,
     ModelNotFoundError,
+    TokenRepeatError,
 )
 from yok_ai.llm.schemas import (
     ChatMessage,
@@ -160,8 +162,13 @@ class OllamaClient(LLMClient):
         payload = request.to_ollama_payload()
         url = "/api/chat"
 
-        response = self._send_with_retry("POST", url, json_payload=payload)
-        return self._parse_chat_response(response, model_name=request.model)
+        start_time = time.perf_counter()
+        response = self._send_with_retry("POST", url, json_payload=payload,
+                                         timeout=request.timeout_seconds)
+        latency = round(time.perf_counter() - start_time, 4)
+        chat_resp = self._parse_chat_response(response, model_name=request.model)
+        chat_resp.latency_seconds = latency
+        return chat_resp
 
     def list_models(self) -> list[ModelInfo]:
         """Query locally installed models from `/api/tags`.
@@ -230,14 +237,23 @@ class OllamaClient(LLMClient):
         method: str,
         endpoint: str,
         json_payload: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
         """Send HTTP request with bounded retries for transient connection errors."""
         last_error: Exception | None = None
         full_url = urljoin(f"{self.base_url}/", endpoint.lstrip("/"))
 
-        for attempt in range(self.max_retries + 1):
+        from yok_ai.execution_control import active_execution
+        control = active_execution.get()
+        retries = 0 if control is not None else self.max_retries
+        for attempt in range(retries + 1):
             try:
-                response = self._client.request(method, endpoint, json=json_payload)
+                kwargs = {"json": json_payload}
+                if timeout is not None:
+                    kwargs["timeout"] = timeout
+                if control is not None:
+                    control.check()
+                response = self._client.request(method, endpoint, **kwargs)
                 self._handle_http_status(response)
                 return response
             except (httpx.ConnectError, httpx.NetworkError) as exc:
@@ -249,7 +265,7 @@ class OllamaClient(LLMClient):
                     self.max_retries + 1,
                     exc,
                 )
-                if attempt >= self.max_retries:
+                if attempt >= retries:
                     raise LLMConnectionError(
                         f"Failed to connect to Ollama at {self.base_url}: "
                         "Server unreachable or connection refused. "
@@ -262,7 +278,7 @@ class OllamaClient(LLMClient):
                 httpx.PoolTimeout,
             ) as exc:
                 # Do not retry read timeouts for POST requests to avoid duplicated inference
-                if isinstance(exc, httpx.ReadTimeout) or attempt >= self.max_retries:
+                if isinstance(exc, httpx.ReadTimeout) or attempt >= retries:
                     raise LLMTimeoutError(
                         f"Request to Ollama at {self.base_url} timed out after {self.timeout}s."
                     ) from exc
@@ -309,6 +325,12 @@ class OllamaClient(LLMClient):
             )
 
         if status >= 500:
+            if "repeat" in error_msg.lower():
+                raise TokenRepeatError(
+                    f"Server error HTTP {status}: {error_msg}",
+                    status_code=status,
+                    response_body=text,
+                )
             raise LLMHTTPError(
                 f"Server error HTTP {status}: {error_msg}",
                 status_code=status,
@@ -344,6 +366,10 @@ class OllamaClient(LLMClient):
                 f"Invalid message structure in Ollama response: {exc}"
             ) from exc
 
+        # Never extract executable fallback calls from a Qwen thinking block.
+        from yok_ai.llm.thinking import actionable_content
+
+        chat_message.content = actionable_content(chat_message.content)
         # Fallback tool-call extraction if native tool_calls is empty
         if not chat_message.tool_calls and chat_message.content:
             fallback = _extract_fallback_tool_calls(chat_message.content)
@@ -365,7 +391,10 @@ class OllamaClient(LLMClient):
 
         return ChatResponse(
             message=chat_message,
+            provider="ollama",
+            model=model_name,
             done=data.get("done", True),
             done_reason=data.get("done_reason"),
             metadata=metadata,
+            raw_response=data,
         )

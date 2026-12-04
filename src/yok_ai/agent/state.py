@@ -16,3 +16,4 @@ class AgentState(StrEnum):
     FAILED = "FAILED"
     STOPPED = "STOPPED"
     STALLED = "STALLED"
+    INCOMPLETE = "INCOMPLETE"

@@ -38,7 +38,8 @@ def extract_min_test_count(task: str) -> int | None:
         r"(?:(?:meaningful|discoverable|unit|pytest|independent|different)\s+)*tests?\b",
         r"\b(?:with|contain(?:ing)?|write|create|implement)\s+([0-9]+|[a-z]+)\s+"
         r"(?:(?:meaningful|discoverable|unit|pytest|independent|different)\s+)*tests?\b",
-        r"\b([0-9]+|[a-z]+)\s+(?:(?:meaningful|discoverable|unit|pytest|independent|different)\s+)*tests?\b",
+        r"\b([0-9]+|[a-z]+)\s+"
+        r"(?:(?:meaningful|discoverable|unit|pytest|independent|different)\s+)*tests?\b",
     ]
     for pattern in patterns:
         for match in re.finditer(pattern, task, re.IGNORECASE):
@@ -409,6 +410,25 @@ def check_requirement_regression(
 
     # 4. Required functions regression check
     req_functions = set(reqs.get("functions", []))
+    if not is_test_file and re.search(
+        r"\bpreserve (?:all )?(?:(?:existing|public|callable|function|method)\s+)*"
+        r"(?:functions|interfaces|signatures|callables)\b",
+        task,
+        re.I,
+    ):
+        func_types = (ast.FunctionDef, ast.AsyncFunctionDef)
+        old_public = {node.name: node for node in old_tree.body if isinstance(node, func_types)}
+        new_public = {node.name: node for node in new_tree.body if isinstance(node, func_types)}
+        req_functions.update(old_public)
+        for name in old_public.keys() & new_public.keys():
+            old, new = old_public[name], new_public[name]
+            if type(old) is not type(new) or ast.unparse(old.args) != ast.unparse(new.args):
+                return (
+                    False,
+                    f"Preserve the callable interface {name}({ast.unparse(old.args)}) "
+                    f"in {file_path}.",
+                    {"regression_type": "changed_interface"},
+                )
     if req_functions and not is_test_file:
         old_fns, _ = extract_defined_functions_and_methods(old_tree)
         new_fns, _ = extract_defined_functions_and_methods(new_tree)
@@ -421,8 +441,7 @@ def check_requirement_regression(
                 False,
                 f"Requirement Regression Error in '{file_path}': Proposed changes remove or stub "
                 f"previously implemented required function(s): {lost_str}. "
-                "Use 'edit_file' to apply targeted modifications instead of overwriting the "
-                "entire file, preserving all previously implemented functions.",
+                "Preserve these implementations in the next authorized mutation.",
                 {
                     "regression_type": "removed_functions",
                     "lost_functions": sorted(lost_functions),

@@ -25,6 +25,9 @@ class VerificationEvidence:
 
     files_created: set[str] = field(default_factory=set)
     files_modified: set[str] = field(default_factory=set)
+    files_restored: set[str] = field(default_factory=set)
+    pre_existing_files: set[str] = field(default_factory=set)
+    behavioral_checks: list[dict[str, Any]] = field(default_factory=list)
     test_commands_run: list[str] = field(default_factory=list)
     tests_passed: bool = False
     test_exit_code: int | None = None
@@ -36,11 +39,16 @@ class VerificationEvidence:
     # Allowed values: PASSED, FAILED, NOT_RUN
     execution_status: str = "NOT_RUN"
     execution_exit_code: int | None = None
-    # Allowed values: VERIFIED, PARTIALLY_VERIFIED, UNVERIFIED, FAILED, BLOCKED, STALLED
+    # Allowed values: VERIFIED, PARTIALLY_VERIFIED, UNVERIFIED, FAILED, BLOCKED,
+    # STALLED, VERIFICATION_INCOMPLETE, FILESYSTEM_VERIFIED, STATICALLY_VERIFIED,
+    # GENERATED, GENERATED_WITH_WARNINGS
     verification_status: str = "UNVERIFIED"
     stalled_reason: str | None = None
     recovery_attempts: int = 0
     unverified_requirements: list[str] = field(default_factory=list)
+    verified_file_hashes: dict[str, str] = field(default_factory=dict)
+    files_read: dict[str, str] = field(default_factory=dict)
+    requirement_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
     invalid_tool_retries: int = 0
     failed_command_retries: int = 0
     text_only_retries: int = 0
@@ -50,6 +58,16 @@ class VerificationEvidence:
     api_verified: bool = False
     files_verified: bool = False
     contract_status: str = "UNCHECKED"
+    failure_records: list[Any] = field(default_factory=list)
+    planning_attempts: int = 1
+    recovery_decisions: list[str] = field(default_factory=list)
+    replanning_events: list[str] = field(default_factory=list)
+    pending_execution_command: str | None = None
+    pending_execution_mode: str = "captured"
+    pending_stdin_payload: str | None = None
+    authorization_blocked: bool = False
+    authorization_reason: str | None = None
+    authorization_source: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -76,6 +94,7 @@ class StepDiagnosticRecord:
     model_followed_instruction: bool | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
     context_message_count: int = 0
+    failure_category: str | None = None
 
 
 @dataclass
@@ -95,6 +114,8 @@ class AgentRunResult:
     planner_model: str | None = None
     coder_model: str | None = None
     plan: dict[str, Any] | None = None
+    checkpoint_saved: bool = False
+    resumed_from_checkpoint: bool = False
 
     @property
     def is_success(self) -> bool:
@@ -103,3 +124,34 @@ class AgentRunResult:
             self.final_state == AgentState.COMPLETED
             and self.evidence.verification_status == "VERIFIED"
         )
+
+    @property
+    def outcome_label(self) -> str:
+        """Standardized meaningful completion outcome label according to YOK AI 2.0 policy."""
+        if (
+            self.final_state == AgentState.COMPLETED
+            and self.evidence.verification_status == "VERIFIED"
+        ):
+            return "COMPLETED (VERIFIED)"
+        if (
+            self.final_state == AgentState.COMPLETED
+            and self.evidence.verification_status
+            in {"STATICALLY_VERIFIED", "GENERATED", "GENERATED_WITH_WARNINGS"}
+        ):
+            return f"COMPLETED ({self.evidence.verification_status})"
+        if (
+            self.final_state == AgentState.COMPLETED
+            and self.evidence.verification_status == "VERIFICATION_INCOMPLETE"
+        ):
+            return "COMPLETED (VERIFICATION_INCOMPLETE)"
+        if self.final_state == AgentState.BLOCKED:
+            return "BLOCKED (RESUMABLE)"
+        if self.final_state in (
+            AgentState.STOPPED,
+            AgentState.STALLED,
+            AgentState.INCOMPLETE,
+        ):
+            return "INCOMPLETE (RESUMABLE)"
+        if self.final_state == AgentState.FAILED:
+            return "FAILED (UNRECOVERABLE)"
+        return f"{self.final_state} ({self.evidence.verification_status})"

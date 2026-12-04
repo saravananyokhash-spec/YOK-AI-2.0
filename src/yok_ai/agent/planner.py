@@ -3,21 +3,35 @@
 Generates validated, JSON-structured implementation plans using a dedicated planning model
 (default: qwen3:4b). Planner outputs are treated as untrusted data and strictly validated
 before being provided as advisory context to the coder model.
+Includes multi-attempt resilient planning recovery and transient error backoff.
 """
 
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from yok_ai.execution_control import active_execution
 from yok_ai.llm.client import LLMClient
+from yok_ai.llm.exceptions import (
+    LLMConnectionError,
+    LLMTimeoutError,
+    ModelNotFoundError,
+    TokenExhaustionError,
+)
 from yok_ai.llm.schemas import ChatMessage, ChatRequest, Role
 
 logger = logging.getLogger("yok_ai.agent.planner")
 
 MAX_PLAN_STEPS = 15
+DEFAULT_MAX_PLAN_RETRIES = 3
+PLANNER_MAX_OUTPUT_TOKENS = 1024
+MIN_PLANNER_RETRY_TOKENS = 256
 
 PLANNER_SYSTEM_PROMPT = """You are a software engineering task planner for YOK AI 2.0.
 Your role is to analyze user requests and produce a concise, structured implementation plan.
@@ -25,8 +39,21 @@ Your role is to analyze user requests and produce a concise, structured implemen
 You must respond with ONLY a valid JSON object matching this exact schema:
 {
   "objective": "<concise summary of task goal>",
+  "technology_stack": ["<e.g. html, css, javascript or python>"],
   "required_files": ["<file1>", "<file2>"],
   "required_directories": ["<dir1>"],
+  "entry_point": "<main entry file, e.g. index.html or main.py>",
+  "module_contracts": [
+    {
+      "file": "<file1>",
+      "responsibility": "<concise role>",
+      "exports": ["<symbolOrFunction>"],
+      "dependencies": ["<depFile>"]
+    }
+  ],
+  "shared_data_contracts": [
+    "<concise shared data/storage/serialization rule, e.g. JSON ISO date strings>"
+  ],
   "steps": [
     "<ordered implementation step 1>",
     "<ordered implementation step 2>"
@@ -39,14 +66,42 @@ You must respond with ONLY a valid JSON object matching this exact schema:
 RULES:
 1. Output strictly valid JSON. Do not include markdown fences, comments, or prose outside JSON.
 2. Keep the plan focused and concise (at most 15 steps).
-3. Do not invent requirements outside the user request.
+3. Do not invent requirements outside the user request. Preserve exact requirement semantics
+   (for example, keep 'division by zero' specific rather than broadening it into 'zero handling').
 4. Each step must be clear and actionable.
 5. Do not include tool syntax or executable commands inside the plan.
+6. NEVER list file paths (e.g. 'menu.py') under 'required_directories'. Files belong strictly
+   under 'required_files'.
+7. NEVER include security approval, confirmation, or 'Do you want to proceed? (y/n)' prompts
+   in plans. Shell command authorization is external to application code.
+8. If the task requests files directly in the workspace root, do NOT list or plan subdirectories.
+9. When manual user interaction is requested, plan an interactive execution step (with
+   execution_mode="interactive" and no stdin_data), followed by automated verification.
+10. Prefer a simple, coherent file layout for small applications; avoid excessive module
+    fragmentation when fewer modules satisfy the requirements.
+11. Ensure shared_data_contracts capture fields needed by dependent features (such as date/
+    timestamp fields for time-based summaries, or category/type fields for filtering).
+12. Use standard-library languages (plain Python with json/sqlite3/argparse, or static HTML/
+    CSS/JS) by default; do NOT introduce external frameworks (e.g. Flask, React, Vue) unless
+    explicitly requested by the user.
+13. NEVER plan hidden config/secret dotfiles (such as .env, .flaskenv, .gitignore) or
+    unrequested boilerplate files.
 """
 
 
 class PlanValidationError(Exception):
     """Raised when task planning output is missing, malformed, or fails schema validation."""
+
+
+class ModuleContract(BaseModel):
+    """Compact interface contract for a planned module."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    file: str
+    responsibility: str = ""
+    exports: list[str] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
 
 
 class TaskPlan(BaseModel):
@@ -55,8 +110,12 @@ class TaskPlan(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     objective: str
+    technology_stack: list[str] = Field(default_factory=list)
     required_files: list[str] = Field(default_factory=list)
     required_directories: list[str] = Field(default_factory=list)
+    entry_point: str | None = None
+    module_contracts: list[ModuleContract] = Field(default_factory=list)
+    shared_data_contracts: list[str] = Field(default_factory=list)
     steps: list[str]
     verification_criteria: list[str] = Field(default_factory=list)
 
@@ -98,12 +157,22 @@ class TaskPlan(BaseModel):
     @field_validator("required_directories", mode="before")
     @classmethod
     def validate_required_directories(cls, v: Any) -> list[str]:
-        """Normalize required directories list."""
+        """Normalize required directories list and filter out obvious file paths."""
         if v is None:
             return []
         if not isinstance(v, list):
             raise ValueError("required_directories must be a list of strings")
-        return [str(d).strip() for d in v if str(d).strip()]
+        from yok_ai.tools.filesystem import KNOWN_FILE_EXTENSIONS
+
+        cleaned: list[str] = []
+        for d in v:
+            s = str(d).strip()
+            if not s:
+                continue
+            if Path(s).suffix.lower() in KNOWN_FILE_EXTENSIONS:
+                continue
+            cleaned.append(s)
+        return cleaned
 
     @field_validator("verification_criteria", mode="before")
     @classmethod
@@ -132,13 +201,14 @@ def _extract_json_payload(content: str) -> dict[str, Any]:
         trimmed = "\n".join(lines).strip()
 
     try:
-        parsed = json.loads(trimmed)
+        parsed = json.loads(trimmed, strict=False)
     except json.JSONDecodeError as exc:
         # Fallback: locate outermost JSON braces
-        match = re.search(r"(\{.*\})", trimmed, re.DOTALL)
+        clean_text = re.sub(r"\\'", "'", trimmed)
+        match = re.search(r"(\{.*\})", clean_text, re.DOTALL)
         if match:
             try:
-                parsed = json.loads(match.group(1))
+                parsed = json.loads(match.group(1), strict=False)
             except json.JSONDecodeError as inner_exc:
                 raise PlanValidationError(f"Malformed JSON plan: {inner_exc}") from inner_exc
         else:
@@ -185,6 +255,205 @@ def format_plan_for_coder(plan: TaskPlan) -> str:
     return "\n".join(lines)
 
 
+def format_contracts_for_unit(plan: TaskPlan | None, target_file: str | None = None) -> str:
+    """Format compact architectural interface contracts for a focused developer unit."""
+    if plan is None:
+        return ""
+    lines: list[str] = []
+    if plan.technology_stack:
+        lines.append("Technology stack: " + ", ".join(plan.technology_stack[:6]))
+    if plan.entry_point:
+        lines.append(f"Entry point: {plan.entry_point}")
+    if plan.shared_data_contracts:
+        lines.append("Data contracts: " + "; ".join(plan.shared_data_contracts[:5]))
+    target_deps: set[str] = set()
+    if target_file:
+        for mc in plan.module_contracts:
+            if mc.file == target_file:
+                target_deps.update(mc.dependencies)
+    relevant = [
+        c
+        for c in plan.module_contracts
+        if not target_file
+        or c.file == target_file
+        or c.file in target_deps
+        or target_file in c.dependencies
+    ]
+    for c in relevant[:8]:
+        exp = f" exports=[{', '.join(c.exports[:8])}]" if c.exports else ""
+        deps = f" deps=[{', '.join(c.dependencies[:6])}]" if c.dependencies else ""
+        lines.append(f"- {c.file}: {c.responsibility}{exp}{deps}".strip())
+    return "\n".join(lines)
+
+
+def _infer_technology_stack(plan: TaskPlan) -> list[str]:
+    """Infer technology stack from planned artifacts when omitted."""
+    if plan.technology_stack:
+        return [s.strip().lower() for s in plan.technology_stack if s.strip()]
+    exts = {Path(f).suffix.lower() for f in plan.required_files}
+    names = {Path(f).name.lower() for f in plan.required_files}
+    stack: list[str] = []
+    if ".html" in exts or ".htm" in exts:
+        stack.append("html")
+    if ".css" in exts:
+        stack.append("css")
+    if exts & {".js", ".mjs", ".cjs"}:
+        stack.append("javascript")
+    if exts & {".ts", ".tsx"}:
+        stack.append("typescript")
+    if ".vue" in exts:
+        stack.append("vue")
+    if exts & {".jsx", ".tsx"}:
+        stack.append("react")
+    if ".svelte" in exts:
+        stack.append("svelte")
+    if ".py" in exts:
+        stack.append("python")
+    if "package.json" in names and "node" not in stack:
+        stack.append("node")
+    return stack
+
+
+def disallowed_extensions_for_stack(
+    technology_stack: list[str], required_files: list[str]
+) -> set[str]:
+    """Return framework component extensions disallowed by the validated architecture."""
+    stack_lower = {s.strip().lower() for s in technology_stack}
+    exts = {Path(f).suffix.lower() for f in required_files}
+    names = {Path(f).name.lower() for f in required_files}
+    if "package.json" in names:
+        return set()
+    disallowed: set[str] = set()
+    if "vue" not in stack_lower and ".vue" not in exts:
+        disallowed.add(".vue")
+    if not (stack_lower & {"react", "next", "nextjs", "jsx", "tsx"}) and not (
+        exts & {".jsx", ".tsx"}
+    ):
+        disallowed.update({".jsx", ".tsx"})
+    if "svelte" not in stack_lower and ".svelte" not in exts:
+        disallowed.add(".svelte")
+    return disallowed
+
+
+def validate_and_reconcile_plan(plan: TaskPlan) -> tuple[TaskPlan, list[str]]:
+    """Validate module_contracts, detect cycles/inconsistencies, and reconcile entry deps."""
+    import posixpath
+
+    def _norm(p: str) -> str:
+        res = posixpath.normpath(str(p).replace("\\", "/"))
+        return res[2:] if res.startswith("./") else res
+
+    warnings: list[str] = []
+    filtered_files: list[str] = []
+    for raw_f in plan.required_files:
+        f = _norm(raw_f)
+        if any(part.startswith(".") for part in Path(f).parts):
+            warnings.append(f"Removed excluded hidden/dotfile {f!r} from required_files")
+            continue
+        if f and f not in filtered_files:
+            filtered_files.append(f)
+    norm_entry = _norm(plan.entry_point) if plan.entry_point else plan.entry_point
+    stack = _infer_technology_stack(plan.model_copy(update={"required_files": filtered_files}))
+    known = set(filtered_files)
+    contracts_by_file: dict[str, ModuleContract] = {}
+    for c in plan.module_contracts:
+        c_file = _norm(c.file)
+        if any(part.startswith(".") for part in Path(c_file).parts):
+            continue
+        cleaned_deps: list[str] = []
+        for raw_dep in c.dependencies:
+            dep = _norm(raw_dep)
+            if dep == c_file:
+                warnings.append(f"Removed self-dependency on {c_file}")
+                continue
+            if known and dep not in known:
+                warnings.append(f"{c_file}: dependency {dep!r} is not in required_files")
+                continue
+            if dep not in cleaned_deps:
+                cleaned_deps.append(dep)
+        contracts_by_file[c_file] = c.model_copy(
+            update={"file": c_file, "dependencies": cleaned_deps}
+        )
+
+    # Reconcile entry script dependencies when omitted by planner while other modules exist
+    code_impl = [
+        f
+        for f in filtered_files
+        if Path(f).suffix.lower() in {".js", ".mjs", ".ts", ".py"}
+        and not (Path(f).name.startswith("test_") or "tests" in Path(f).parts)
+    ]
+    if len(code_impl) > 1:
+        entry_script = next(
+            (
+                f
+                for f in code_impl
+                if f == norm_entry
+                or Path(f).name in {"main.js", "app.js", "index.js", "main.py", "app.py"}
+            ),
+            None,
+        )
+        if entry_script:
+            mc = contracts_by_file.get(entry_script)
+            if mc is None:
+                inferred = [f for f in code_impl if f != entry_script]
+                contracts_by_file[entry_script] = ModuleContract(
+                    file=entry_script,
+                    responsibility="Application entry point wiring modules and UI/CLI",
+                    exports=[],
+                    dependencies=inferred,
+                )
+            elif not mc.dependencies:
+                # Connect modules not already depended on by another non-entry module
+                other_deps = {
+                    d
+                    for fname, other in contracts_by_file.items()
+                    if fname != entry_script
+                    for d in other.dependencies
+                }
+                inferred = [
+                    f for f in code_impl if f != entry_script and f not in other_deps
+                ] or [f for f in code_impl if f != entry_script]
+                contracts_by_file[entry_script] = mc.model_copy(update={"dependencies": inferred})
+
+    # Detect cycles via DFS
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            warnings.append(f"Cyclic dependency detected involving {node}")
+            return
+        visiting.add(node)
+        mc = contracts_by_file.get(node)
+        if mc:
+            for dep in mc.dependencies:
+                _dfs(dep)
+        visiting.remove(node)
+        visited.add(node)
+
+    for fname in list(contracts_by_file):
+        _dfs(fname)
+
+    reconciled_contracts = [
+        contracts_by_file[f] for f in filtered_files if f in contracts_by_file
+    ]
+    for fname, mc in contracts_by_file.items():
+        if fname not in filtered_files:
+            reconciled_contracts.append(mc)
+
+    updated = plan.model_copy(
+        update={
+            "technology_stack": stack,
+            "entry_point": norm_entry,
+            "required_files": filtered_files,
+            "module_contracts": reconciled_contracts,
+        }
+    )
+    return updated, warnings
+
+
 class TaskPlanner:
     """Task planning component that generates structured JSON plans using a planning model."""
 
@@ -193,13 +462,22 @@ class TaskPlanner:
         client: LLMClient,
         model: str = "qwen3:4b",
         max_plan_steps: int = MAX_PLAN_STEPS,
+        max_retries: int = DEFAULT_MAX_PLAN_RETRIES,
+        backoff_base_delay: float = 0.5,
+        observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.client = client
         self.model = model.strip() if model else "qwen3:4b"
         self.max_plan_steps = max_plan_steps
+        self.max_retries = max(1, max_retries)
+        self.backoff_base_delay = max(0.0, backoff_base_delay)
+        self.observer = observer
+        self.attempts: int = 0
+        self.telemetry_history: list[dict[str, Any]] = []
+        self.last_telemetry: dict[str, Any] | None = None
 
     def generate_plan(self, task: str) -> TaskPlan:
-        """Generate and validate a structured task plan for the given task.
+        """Generate and validate a structured task plan with bounded recovery retries.
 
         Args:
             task: The original authoritative user task prompt.
@@ -209,31 +487,161 @@ class TaskPlanner:
 
         Raises:
             PlanValidationError: If plan is empty, malformed, or fails schema validation.
+            ModelNotFoundError: If the configured planning model is not installed.
         """
         cleaned_task = task.strip()
         if not cleaned_task:
             raise PlanValidationError("Task prompt cannot be empty.")
 
-        request = ChatRequest(
-            model=self.model,
-            messages=[
-                ChatMessage(role=Role.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
-                ChatMessage(role=Role.USER, content=cleaned_task),
-            ],
-            tools=[],  # Planner has no tools - cannot call filesystem or shell tools
-            options={"temperature": 0.0},
+        self.attempts = 0
+        self.telemetry_history = []
+        self.last_telemetry = None
+
+        messages: list[ChatMessage] = [
+            ChatMessage(role=Role.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
+            ChatMessage(role=Role.USER, content=cleaned_task),
+            ChatMessage(
+                role=Role.USER,
+                content="Required JSON schema: " + json.dumps(TaskPlan.model_json_schema()),
+            ),
+        ]
+
+        last_error = "Planning attempt failed"
+        content = ""
+
+        for attempt in range(1, self.max_retries + 1):
+            self.attempts = attempt
+            control = active_execution.get()
+            if control is not None:
+                remaining_budget = control.limits.max_output_tokens - control._output_charged
+                min_needed = MIN_PLANNER_RETRY_TOKENS if attempt > 1 else 1
+                if remaining_budget < min_needed:
+                    raise TokenExhaustionError(
+                        "Insufficient remaining shared output-token budget for planner "
+                        f"attempt {attempt} ({remaining_budget} remaining, need {min_needed})"
+                    )
+            try:
+                request = ChatRequest(
+                    model=self.model,
+                    messages=messages,
+                    tools=[],  # Planner has no tools - cannot call filesystem or shell tools
+                    response_schema=TaskPlan.model_json_schema(),
+                    max_tokens=PLANNER_MAX_OUTPUT_TOKENS,
+                    think=False,
+                    options={"temperature": 0.0},
+                )
+                response = self.client.chat(request)
+                usage = response.token_usage
+                remaining_after = (
+                    control.limits.max_output_tokens - control._output_charged
+                    if control is not None
+                    else None
+                )
+                reserved_tokens = PLANNER_MAX_OUTPUT_TOKENS
+                if control is not None and control.provider_events:
+                    reserved_tokens = int(
+                        control.provider_events[-1].get(
+                            "reserved_output_tokens", PLANNER_MAX_OUTPUT_TOKENS
+                        )
+                    )
+                think_setting = getattr(self.client, "think", None)
+                effective_think = think_setting if think_setting is not None else False
+                telemetry = {
+                    "attempt": attempt,
+                    "model": response.model or self.model,
+                    "thinking_enabled": bool(effective_think),
+                    "reserved_output_tokens": reserved_tokens,
+                    "actual_completion_tokens": usage.completion_tokens if usage else None,
+                    "reasoning_tokens": usage.reasoning_tokens if usage else None,
+                    "remaining_shared_budget": remaining_after,
+                    "finish_reason": response.finish_reason or response.done_reason,
+                }
+                self.last_telemetry = telemetry
+                self.telemetry_history.append(telemetry)
+                logger.info(
+                    "Planner attempt %d/%d telemetry: model=%s think=%s reserved=%s "
+                    "completion=%s reasoning=%s remaining=%s finish=%s",
+                    attempt,
+                    self.max_retries,
+                    telemetry["model"],
+                    telemetry["thinking_enabled"],
+                    telemetry["reserved_output_tokens"],
+                    telemetry["actual_completion_tokens"],
+                    telemetry["reasoning_tokens"],
+                    telemetry["remaining_shared_budget"],
+                    telemetry["finish_reason"],
+                )
+                if self.observer is not None:
+                    self.observer(telemetry)
+
+                content = (response.content or "").strip()
+                if not content:
+                    raise PlanValidationError("Planner returned empty response.")
+
+                data = _extract_json_payload(content)
+
+                # Normalize common objective synonyms without fabricating missing requirements
+                if "objective" not in data:
+                    for syn in ("goal", "task_goal", "task_objective", "title"):
+                        if syn in data and isinstance(data[syn], str) and data[syn].strip():
+                            data["objective"] = data[syn].strip()
+                            break
+
+                plan = TaskPlan.model_validate(data)
+                logger.info(
+                    "Task plan successfully generated and validated on attempt %d/%d",
+                    attempt,
+                    self.max_retries,
+                )
+                return plan
+
+            except (ModelNotFoundError, TokenExhaustionError):
+                # Permanent configuration or budget exhaustion failure: do NOT retry
+                raise
+            except (LLMConnectionError, LLMTimeoutError) as exc:
+                last_error = f"Transient LLM transport failure ({type(exc).__name__}): {exc}"
+                logger.warning(
+                    "Planner transport failure on attempt %d/%d: %s",
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                if attempt < self.max_retries:
+                    delay = min(self.backoff_base_delay * (2 ** (attempt - 1)), 8.0)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+            except (PlanValidationError, ValidationError) as exc:
+                validation_msg = (
+                    json.dumps(
+                        [
+                            {"field": e["loc"], "type": e["type"]}
+                            for e in exc.errors(include_input=False, include_url=False)
+                        ]
+                    )
+                    if isinstance(exc, ValidationError)
+                    else "Failed to parse valid JSON plan"
+                )
+                last_error = validation_msg
+                logger.warning(
+                    "Planner output validation failure on attempt %d/%d: %s",
+                    attempt,
+                    self.max_retries,
+                    validation_msg,
+                )
+                if attempt < self.max_retries:
+                    # Compact corrective nudge preserving original schema without bloating prompt
+                    correction_nudge = (
+                        f"Previous plan failed validation ({validation_msg}). "
+                        "Return ONLY a compact valid JSON object matching the TaskPlan schema "
+                        "(objective, required_files, required_directories, steps, "
+                        "verification_criteria) with no markdown fences or extra prose."
+                    )
+                    if content:
+                        messages.append(ChatMessage(role=Role.ASSISTANT, content=content[:400]))
+                    messages.append(ChatMessage(role=Role.USER, content=correction_nudge))
+                    continue
+
+        raise PlanValidationError(
+            f"Task planning failed after {self.max_retries} attempts. Last error: {last_error}"
         )
-
-        response = self.client.chat(request)
-        content = response.content or ""
-        if not content.strip():
-            raise PlanValidationError("Planner returned empty response.")
-
-        # Model output is untrusted data: validate via Pydantic schema
-        data = _extract_json_payload(content)
-        try:
-            plan = TaskPlan.model_validate(data)
-        except ValidationError as exc:
-            raise PlanValidationError(f"Invalid plan structure: {exc}") from exc
-
-        return plan
