@@ -6,7 +6,12 @@ import sys
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from yok_ai.agent.static_analysis import python_source_inconsistencies
+from yok_ai.agent.static_analysis import (
+    js_const_reassignments,
+    js_unbound_event_handlers,
+    js_unsafe_innerhtml_interpolations,
+    python_source_inconsistencies,
+)
 from yok_ai.tools.mvp import entries, safe_path
 
 
@@ -15,13 +20,17 @@ class AssetParser(HTMLParser):
         super().__init__()
         self.paths = []
         self.script_tags: list[tuple[str, bool]] = []
+        self.style_tags: list[str] = []
         self.element_ids: set[str] = set()
+        self.element_classes: set[str] = set()
         self.inline_handlers: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
         if attr_map.get("id"):
             self.element_ids.add(str(attr_map["id"]).strip())
+        if attr_map.get("class"):
+            self.element_classes.update(str(attr_map["class"]).split())
         for attr_name, attr_val in attrs:
             if attr_name.lower().startswith("on") and attr_val:
                 m = re.match(
@@ -37,6 +46,11 @@ class AssetParser(HTMLParser):
             if tag == "script":
                 is_module = str(attr_map.get("type", "")).strip().lower() == "module"
                 self.script_tags.append((parsed.path, is_module))
+            elif tag == "link" and (
+                "stylesheet" in str(attr_map.get("rel", "")).lower()
+                or parsed.path.lower().endswith(".css")
+            ):
+                self.style_tags.append(parsed.path)
 
 
 def dependency_issues(root):
@@ -246,15 +260,19 @@ def integration_issues(
         )
     ]
     html_files = [p for p in files if p.suffix.lower() in {".html", ".htm"}]
+    css_files = [p for p in files if p.suffix.lower() == ".css"]
 
     referenced_files: set = set()
     html_scripts: set = set()
+    html_styles: set = set()
     all_html_ids: set[str] = set()
+    all_html_classes: set[str] = set()
     for hfile in html_files:
         hrel = hfile.relative_to(root).as_posix()
         parser = AssetParser()
         parser.feed(hfile.read_text(encoding="utf-8-sig", errors="replace"))
         all_html_ids.update(parser.element_ids)
+        all_html_classes.update(parser.element_classes)
         for asset in parser.paths:
             target = safe_path(
                 root, str((root if asset.startswith("/") else hfile.parent) / asset.lstrip("/"))
@@ -263,6 +281,18 @@ def integration_issues(
                 referenced_files.add(target)
                 if target.suffix.lower() in _JS_EXTS:
                     html_scripts.add(target)
+                elif target.suffix.lower() == ".css":
+                    html_styles.add(target)
+        for style_asset in parser.style_tags:
+            target = safe_path(
+                root,
+                str(
+                    (root if style_asset.startswith("/") else hfile.parent)
+                    / style_asset.lstrip("/")
+                ),
+            )
+            if target.is_file():
+                html_styles.add(target)
         loaded_module_scripts: list[tuple[str, str]] = []
         loaded_classic_scripts: list[str] = []
         for asset, is_module in parser.script_tags:
@@ -313,27 +343,54 @@ def integration_issues(
             "HTML entry point does not load any workspace JavaScript module"
         )
 
-    # Conservatively check static getElementById references against HTML ids
+    if html_files and css_files and not html_styles and all_html_classes:
+        hrel_entry = html_files[0].relative_to(root).as_posix()
+        for cfile in css_files:
+            css_text = cfile.read_text(encoding="utf-8-sig", errors="replace")
+            css_classes = set(re.findall(r"\.([A-Za-z_-][\w-]*)", css_text))
+            if css_classes & all_html_classes:
+                issues.append(
+                    f"{hrel_entry}: workspace stylesheet "
+                    f"'{cfile.relative_to(root).as_posix()}' is not linked by HTML entry point"
+                )
+
+    # Check static literal getElementById / querySelector('#id') references against HTML and
+    # statically created JS element IDs without disabling checks globally on .innerHTML.
     if html_files and js_files:
         all_js_text = "\n".join(
             j.read_text(encoding="utf-8-sig", errors="replace") for j in js_files
         )
-        dynamic_ids = bool(
-            re.search(r"(?:\.innerHTML\s*=|setAttribute\s*\(\s*['\"]id['\"]|\.id\s*=)", all_js_text)
+        js_created_ids: set[str] = set()
+        js_created_ids.update(
+            re.findall(
+                r"""\b(?:setAttribute\s*\(\s*['"]id['"]\s*,|\.id\s*=)\s*['"]([A-Za-z_][\w:-]*)['"]""",
+                all_js_text,
+            )
         )
-        if not dynamic_ids:
-            for jfile in js_files:
-                jrel = jfile.relative_to(root).as_posix()
-                jtxt = jfile.read_text(encoding="utf-8-sig", errors="replace")
-                for m in re.finditer(
+        js_created_ids.update(
+            re.findall(r"""\bid\s*=\s*['"]([A-Za-z_][\w:-]*)['"]""", all_js_text)
+        )
+        known_ids = all_html_ids | js_created_ids
+        for jfile in js_files:
+            jrel = jfile.relative_to(root).as_posix()
+            jtxt = jfile.read_text(encoding="utf-8-sig", errors="replace")
+            checked_refs: set[tuple[str, str]] = set()
+            for pat, kind in (
+                (
                     r"""document\.getElementById\s*\(\s*['"]([A-Za-z_][\w:-]*)['"]\s*\)""",
-                    jtxt,
-                ):
+                    "getElementById",
+                ),
+                (
+                    r"""document\.querySelector\s*\(\s*['"]#([A-Za-z_][\w:-]*)['"]\s*\)""",
+                    "querySelector",
+                ),
+            ):
+                for m in re.finditer(pat, jtxt):
                     dom_id = m.group(1)
-                    if dom_id not in all_html_ids:
-                        issues.append(
-                            f"{jrel}: getElementById('{dom_id}') references missing HTML id"
-                        )
+                    if dom_id not in known_ids and (kind, dom_id) not in checked_refs:
+                        checked_refs.add((kind, dom_id))
+                        arg = dom_id if kind == "getElementById" else f"#{dom_id}"
+                        issues.append(f"{jrel}: {kind}('{arg}') references missing HTML id")
 
     # Check JS/TS imports, exported interfaces, empty/placeholder functions, and TODO comments
     for jfile in js_files:
@@ -344,6 +401,12 @@ def integration_issues(
         syntax_error = _javascript_error(jfile, text)
         if syntax_error:
             issues.append(f"{rel}: {syntax_error}")
+        for js_issue in (
+            js_const_reassignments(text)
+            + js_unsafe_innerhtml_interpolations(text)
+            + js_unbound_event_handlers(text)
+        ):
+            issues.append(f"{rel}: {js_issue}")
         if _PLACEHOLDER_COMMENT_RE.search(text):
             issues.append(f"{rel}: contains placeholder/TODO implementation comment")
         empty_fn_re = re.compile(

@@ -86,6 +86,9 @@ RULES:
     explicitly requested by the user.
 13. NEVER plan hidden config/secret dotfiles (such as .env, .flaskenv, .gitignore) or
     unrequested boilerplate files.
+14. For browser HTML/CSS/JS applications using localStorage or in-memory state, NEVER plan
+    incidental sample JSON files (e.g. task.json, data.json) unless the user explicitly names one;
+    keep entry_point as the HTML file (e.g. index.html) and required_files focused on HTML/CSS/JS.
 """
 
 
@@ -353,6 +356,18 @@ def validate_and_reconcile_plan(plan: TaskPlan) -> tuple[TaskPlan, list[str]]:
         if f and f not in filtered_files:
             filtered_files.append(f)
     norm_entry = _norm(plan.entry_point) if plan.entry_point else plan.entry_point
+    html_files_in_plan = [
+        f for f in filtered_files if Path(f).suffix.lower() in {".html", ".htm"}
+    ]
+    if html_files_in_plan and (
+        not norm_entry
+        or (norm_entry not in filtered_files)
+        or Path(norm_entry).suffix.lower() in {".js", ".mjs", ".css"}
+    ):
+        norm_entry = next(
+            (f for f in html_files_in_plan if Path(f).name == "index.html"),
+            html_files_in_plan[0],
+        )
     stack = _infer_technology_stack(plan.model_copy(update={"required_files": filtered_files}))
     known = set(filtered_files)
     contracts_by_file: dict[str, ModuleContract] = {}

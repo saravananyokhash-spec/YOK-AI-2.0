@@ -567,6 +567,114 @@ def python_source_inconsistencies(source: str, tree: ast.Module) -> list[str]:
     funcs = {
         f.name: f for f in tree.body if isinstance(f, ast.FunctionDef) and not f.decorator_list
     }
+    fn_tables = {t.get_name(): t for t in symbols.get_children()}
+    scope_breaks = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Lambda,
+    )
+    comp_types = (ast.ListComp, ast.SetComp, ast.DictComp)
+
+    def _comp_targets(comp: ast.AST) -> set[str]:
+        targets: set[str] = set()
+        for gen in getattr(comp, "generators", ()):
+            for n in ast.walk(gen.target):
+                if isinstance(n, ast.Name):
+                    targets.add(n.id)
+        return targets
+
+    def _walk_local_scope(
+        node: ast.AST,
+        loads: dict[str, int],
+        stores: dict[str, int],
+        seq: list[int],
+        ignored: frozenset[str] = frozenset(),
+    ) -> None:
+        if isinstance(node, scope_breaks):
+            return
+        if isinstance(node, ast.GeneratorExp):
+            gens = node.generators
+            if gens:
+                _walk_local_scope(gens[0].iter, loads, stores, seq, ignored)
+            return
+        if isinstance(node, comp_types):
+            inner_ignored = ignored | _comp_targets(node)
+            for gen in node.generators:
+                _walk_local_scope(gen.iter, loads, stores, seq, inner_ignored)
+                for cond in gen.ifs:
+                    _walk_local_scope(cond, loads, stores, seq, inner_ignored)
+            for field_name in ("elt", "key", "value"):
+                sub = getattr(node, field_name, None)
+                if sub is not None:
+                    _walk_local_scope(sub, loads, stores, seq, inner_ignored)
+            return
+        if isinstance(node, ast.Assign):
+            _walk_local_scope(node.value, loads, stores, seq, ignored)
+            for target in node.targets:
+                _walk_local_scope(target, loads, stores, seq, ignored)
+            return
+        if isinstance(node, ast.AnnAssign):
+            if node.value is not None:
+                _walk_local_scope(node.value, loads, stores, seq, ignored)
+            _walk_local_scope(node.target, loads, stores, seq, ignored)
+            return
+        if isinstance(node, ast.AugAssign):
+            _walk_local_scope(node.value, loads, stores, seq, ignored)
+            if isinstance(node.target, ast.Name) and node.target.id not in ignored:
+                seq[0] += 1
+                loads.setdefault(node.target.id, seq[0])
+                seq[0] += 1
+                stores.setdefault(node.target.id, seq[0])
+            else:
+                _walk_local_scope(node.target, loads, stores, seq, ignored)
+            return
+        if isinstance(node, ast.Name):
+            if node.id not in ignored:
+                seq[0] += 1
+                if isinstance(node.ctx, ast.Load):
+                    loads.setdefault(node.id, seq[0])
+                elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                    stores.setdefault(node.id, seq[0])
+            return
+        if isinstance(node, ast.ExceptHandler) and node.name and node.name not in ignored:
+            seq[0] += 1
+            stores.setdefault(node.name, seq[0])
+        for child in ast.iter_child_nodes(node):
+            _walk_local_scope(child, loads, stores, seq, ignored)
+
+    for fn_name, fn_node in funcs.items():
+        fn_tab = fn_tables.get(fn_name)
+        if fn_tab is None:
+            continue
+        params = {
+            *(a.arg for a in fn_node.args.posonlyargs),
+            *(a.arg for a in fn_node.args.args),
+            *(a.arg for a in fn_node.args.kwonlyargs),
+        }
+        if fn_node.args.vararg:
+            params.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            params.add(fn_node.args.kwarg.arg)
+        loads: dict[str, int] = {}
+        stores: dict[str, int] = {}
+        seq = [0]
+        for stmt in fn_node.body:
+            _walk_local_scope(stmt, loads, stores, seq)
+        for sym in fn_tab.get_symbols():
+            name = sym.get_name()
+            if (
+                sym.is_local()
+                and not sym.is_parameter()
+                and not sym.is_global()
+                and name not in params
+                and name in loads
+                and name in stores
+                and loads[name] < stores[name]
+            ):
+                issues.append(
+                    f"unbound local variable {name!r} referenced before assignment in {fn_name}"
+                )
     for caller in funcs.values():
         for branch in ast.walk(caller):
             body = getattr(branch, "body", None)
@@ -657,3 +765,325 @@ def storage_requirement_conflicts(task: str, source: str) -> list[str]:
             ):
                 conflicts.append(f"line {ret.lineno}: empty JSON raises an uncaught decoding error")
     return conflicts
+
+
+def _strip_js_literals_and_comments(source: str) -> str:
+    """Replace JS comments, strings, and regex literals with spaces while preserving lines."""
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    prev_sig = ";"
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n - 1 and not (source[i] == "*" and source[i + 1] == "/"):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i < n - 1:
+                out.extend((" ", " "))
+                i += 2
+            prev_sig = " "
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                    continue
+                if c == quote:
+                    break
+            prev_sig = ")"
+            continue
+        if ch == "`":
+            out.append(" ")
+            i += 1
+            tmpl_expr_depth = 0
+            while i < n:
+                c = source[i]
+                if tmpl_expr_depth == 0:
+                    if c == "\\" and i + 1 < n:
+                        out.append("\n" if source[i] == "\n" else " ")
+                        i += 1
+                        out.append("\n" if source[i] == "\n" else " ")
+                        i += 1
+                        continue
+                    if c == "$" and i + 1 < n and source[i + 1] == "{":
+                        out.extend(("(", " "))
+                        i += 2
+                        tmpl_expr_depth = 1
+                        continue
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+                    if c == "`":
+                        break
+                else:
+                    if c == "{":
+                        tmpl_expr_depth += 1
+                    elif c == "}":
+                        tmpl_expr_depth -= 1
+                        if tmpl_expr_depth == 0:
+                            out.append(")")
+                            i += 1
+                            continue
+                    out.append(c)
+                    i += 1
+            prev_sig = ")"
+            continue
+        if ch == "/" and prev_sig in "=([,:;!&|?{};\n":
+            out.append(" ")
+            i += 1
+            in_class = False
+            while i < n:
+                c = source[i]
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(" ")
+                    i += 1
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    break
+            while i < n and source[i].isalpha():
+                out.append(" ")
+                i += 1
+            prev_sig = ")"
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            prev_sig = ch
+        i += 1
+    return "".join(out)
+
+
+def js_const_reassignments(source: str) -> list[str]:
+    """Detect provable reassignments of lexical JavaScript `const` bindings."""
+    cleaned = _strip_js_literals_and_comments(source)
+    scopes: list[dict[str, set[str]]] = [{"const": set(), "other": set()}]
+    pending_params: set[str] = set()
+    issues: list[str] = []
+
+    token_re = re.compile(
+        r"(?:\+\+|--|[+\-*/%&|^]=|===|!==|==|=>|!=|<=|>=|\?\.|\.\.\.|"
+        r"[{}()\[\];,.:=<>]|"
+        r"[A-Za-z_$][\w$]*)"
+    )
+    tokens = list(token_re.finditer(cleaned))
+    decl_mode: str | None = None
+    in_decl_lhs = False
+    init_depth = 0
+    i = 0
+
+    def _lookup_is_const(ident: str) -> bool:
+        for frame in reversed(scopes):
+            if ident in frame["other"]:
+                return False
+            if ident in frame["const"]:
+                return True
+        return False
+
+    def _line_of(pos: int) -> int:
+        return cleaned.count("\n", 0, pos) + 1
+
+    while i < len(tokens):
+        tok = tokens[i].group(0)
+        pos = tokens[i].start()
+        prev_tok = tokens[i - 1].group(0) if i > 0 else ""
+        next_tok = tokens[i + 1].group(0) if i + 1 < len(tokens) else ""
+
+        if tok == "{":
+            scopes.append({"const": set(), "other": set(pending_params)})
+            pending_params.clear()
+            if decl_mode and not in_decl_lhs:
+                init_depth += 1
+            elif in_decl_lhs:
+                pass
+            else:
+                decl_mode = None
+                in_decl_lhs = False
+                init_depth = 0
+            i += 1
+            continue
+        if tok == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+            if decl_mode and not in_decl_lhs and init_depth > 0:
+                init_depth -= 1
+            elif not in_decl_lhs:
+                decl_mode = None
+                init_depth = 0
+            i += 1
+            continue
+        if tok == ";":
+            decl_mode = None
+            in_decl_lhs = False
+            init_depth = 0
+            i += 1
+            continue
+
+        if tok in {"const", "let", "var"} and prev_tok not in {".", "?."}:
+            decl_mode = tok
+            in_decl_lhs = True
+            init_depth = 0
+            i += 1
+            continue
+
+        if tok in {"(", "["}:
+            if decl_mode and not in_decl_lhs:
+                init_depth += 1
+            i += 1
+            continue
+        if tok in {")", "]"}:
+            if decl_mode and not in_decl_lhs and init_depth > 0:
+                init_depth -= 1
+            i += 1
+            continue
+
+        if tok == "function" and prev_tok not in {".", "?."}:
+            j = i + 1
+            if j < len(tokens) and re.fullmatch(r"[A-Za-z_$][\w$]*", tokens[j].group(0)):
+                scopes[-1]["other"].add(tokens[j].group(0))
+                j += 1
+            if j < len(tokens) and tokens[j].group(0) == "(":
+                depth = 1
+                j += 1
+                while j < len(tokens) and depth > 0:
+                    t = tokens[j].group(0)
+                    if t == "(":
+                        depth += 1
+                    elif t == ")":
+                        depth -= 1
+                    elif depth == 1 and re.fullmatch(r"[A-Za-z_$][\w$]*", t):
+                        pt = tokens[j - 1].group(0) if j > 0 else ""
+                        if pt in {"(", ",", "..."}:
+                            pending_params.add(t)
+                    j += 1
+            i += 1
+            continue
+
+        if decl_mode and in_decl_lhs:
+            if tok == "=":
+                in_decl_lhs = False
+            elif tok in {"in", "of"}:
+                in_decl_lhs = False
+                decl_mode = None
+            elif re.fullmatch(r"[A-Za-z_$][\w$]*", tok) and tok not in {"in", "of"}:
+                bucket = "const" if decl_mode == "const" else "other"
+                scopes[-1][bucket].add(tok)
+                if next_tok in {"in", "of"}:
+                    pending_params.add(tok)
+            i += 1
+            continue
+
+        if decl_mode and tok == "," and init_depth == 0:
+            in_decl_lhs = True
+            i += 1
+            continue
+
+        if tok in {"++", "--"} and re.fullmatch(r"[A-Za-z_$][\w$]*", next_tok):
+            if _lookup_is_const(next_tok):
+                issues.append(
+                    f"line {_line_of(pos)}: reassignment of const variable {next_tok!r}"
+                )
+            i += 2
+            continue
+
+        if (
+            re.fullmatch(r"[A-Za-z_$][\w$]*", tok)
+            and tok not in {"const", "let", "var", "return", "typeof", "delete", "void", "new"}
+            and prev_tok not in {".", "?."}
+            and next_tok
+            in {
+                "=",
+                "+=",
+                "-=",
+                "*=",
+                "/=",
+                "%=",
+                "**=",
+                "&&=",
+                "||=",
+                "??=",
+                "++",
+                "--",
+            }
+            and _lookup_is_const(tok)
+        ):
+            issues.append(f"line {_line_of(pos)}: reassignment of const variable {tok!r}")
+        i += 1
+    return sorted(set(issues))
+
+
+def js_unsafe_innerhtml_interpolations(source: str) -> list[str]:
+    """Detect template/concatenated dynamic interpolation directly into .innerHTML."""
+    if re.search(
+        r"\b(?:escapeHtml|escapeHTML|sanitizeHtml|DOMPurify|textToHtml)\b",
+        source,
+    ):
+        return []
+    no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
+    for m in re.finditer(
+        r"\.innerHTML\s*(?:\+?=)\s*`([^`]*)`",
+        no_comments,
+        re.S,
+    ):
+        tmpl = m.group(1)
+        if "${" in tmpl and "<" in tmpl:
+            return [
+                "unsafe innerHTML template interpolation with dynamic values "
+                "(use createElement/textContent or escape user fields)"
+            ]
+    return []
+
+
+def js_unbound_event_handlers(source: str) -> list[str]:
+    """Conservatively detect addEventListener(..., handler) where handler is undefined."""
+    cleaned = _strip_js_literals_and_comments(source)
+    declared = set(re.findall(r"\bfunction\s+([A-Za-z_$][\w$]*)", cleaned))
+    declared.update(re.findall(r"\bclass\s+([A-Za-z_$][\w$]*)", cleaned))
+    declared.update(re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", cleaned))
+    for imp in re.finditer(r"\bimport\s+([^;=\n]+?)\s+from\b", cleaned):
+        for sym in re.findall(r"[A-Za-z_$][\w$]*", imp.group(1)):
+            if sym != "as":
+                declared.add(sym)
+    params: set[str] = set()
+    for pm in re.finditer(
+        r"(?:\bfunction\s*(?:[A-Za-z_$][\w$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)",
+        cleaned,
+    ):
+        raw_params = pm.group(1) or pm.group(2) or ""
+        params.update(re.findall(r"[A-Za-z_$][\w$]*", raw_params))
+    declared.update(params)
+    issues: list[str] = []
+    for m in re.finditer(
+        r"\.addEventListener\s*\(\s*['\"][A-Za-z_:-]+['\"]\s*,\s*([A-Za-z_$][\w$]*)\s*[,)]",
+        source,
+    ):
+        fn = m.group(1)
+        if fn in {"function", "async"} or fn in declared:
+            continue
+        issues.append(f"unresolved event listener handler {fn!r}")
+    return sorted(set(issues))

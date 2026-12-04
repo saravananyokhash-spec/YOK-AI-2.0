@@ -10,6 +10,7 @@ from click.core import ParameterSource
 
 from yok_ai.agent.controller import extract_task_requirements
 from yok_ai.agent.multi_model import (
+    is_existing_enhancement_task,
     normalize_workspace_rel_path,
     resolve_repair_targets,
     run_multi_model,
@@ -116,13 +117,16 @@ def run_command(
         explicit_files = {
             normalize_workspace_rel_path(f) for f in extract_task_requirements(task)["files"]
         }
-        if original_files and re.search(
-            r"\b(?:fix|repair|debug|diagnos\w*|traceback|[a-z_]*error|[a-z_]*exception|"
-            r"crash\w*|fail\w*)\b",
-            task,
-            re.I,
+        if original_files and (
+            re.search(
+                r"\b(?:fix|repair|debug|diagnos\w*|traceback|[a-z_]*error|[a-z_]*exception|"
+                r"crash\w*|fail\w*)\b",
+                task,
+                re.I,
+            )
+            or is_existing_enhancement_task(task, original_files)
         ):
-            requested_files = resolve_repair_targets(task, original_files) | {
+            requested_files = resolve_repair_targets(task, original_files, workspace=root) | {
                 f
                 for f in explicit_files
                 if f not in original_files and Path(f).suffix.lower() != ".json"

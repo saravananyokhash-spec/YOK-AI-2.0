@@ -61,6 +61,8 @@ class _ScriptedProvider(ModelProvider):
             if self.responses
             else ChatMessage(role=Role.ASSISTANT, content="Done.")
         )
+        if isinstance(item, ChatResponse):
+            return item
         msg = (
             item
             if isinstance(item, ChatMessage)
@@ -1921,9 +1923,600 @@ def test_candidate_first_falls_back_to_react_for_ineligible_tasks(tmp_path):
     assert (tmp_path / "b.py").read_text(encoding="utf-8") == "def fb():\n    return 2\n"
 
 
+def test_candidate_first_single_file_enhancement_skips_init_and_preserves_data(tmp_path):
+    from yok_ai.agent.state import AgentState
+
+    pkg = tmp_path / "notes_app"
+    pkg.mkdir()
+    init_src = "def legacy_stub():\n    return {}\n"
+    (pkg / "__init__.py").write_text(init_src, encoding="utf-8")
+    (pkg / "main.py").write_text(
+        "import json\n"
+        "def load_notes():\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+    (pkg / "notes.json").write_text('[{"title": "Alpha", "content": "Keep"}]', encoding="utf-8")
+
+    enhanced_src = (
+        "import json\n"
+        "import os\n\n"
+        "NOTES_FILE = os.path.join(os.path.dirname(__file__), 'notes.json')\n\n"
+        "def load_notes(path=NOTES_FILE):\n"
+        "    if not os.path.exists(path):\n"
+        "        return []\n"
+        "    with open(path, 'r', encoding='utf-8') as f:\n"
+        "        return json.load(f)\n\n"
+        "def search_notes(notes, query):\n"
+        "    return [n for n in notes if query.lower() in n.get('title', '').lower()]\n"
+    )
+    cfg = YokConfig()
+    reg = ProviderRegistry()
+    prov = _ScriptedProvider([f"```python\n{enhanced_src}```\n"])
+    reg.register(prov, "ollama")
+    observed_roles: list[str] = []
+    approvals: list[tuple[str, tuple[str, ...]]] = []
+
+    def approve(op, paths):
+        approvals.append((op, paths))
+        return True
+
+    outcome = run_multi_model(
+        "Enhance the existing Notes application with search filtering and persistent storage "
+        "compatible with the existing notes.json list schema.",
+        tmp_path,
+        cfg,
+        ModelRouter(reg, cfg),
+        approve,
+        quick=True,
+        max_steps=8,
+        observer=lambda _s, d: observed_roles.append(d["role"]) if "role" in d else None,
+    )
+
+    assert outcome.execution.final_state == AgentState.COMPLETED
+    assert len(prov.requests) == 1
+    assert observed_roles == ["developer"]
+    assert approvals == [("modify", ("notes_app/main.py",))]
+    assert (pkg / "__init__.py").read_text(encoding="utf-8") == init_src
+    assert (pkg / "notes.json").read_text(
+        encoding="utf-8"
+    ) == '[{"title": "Alpha", "content": "Keep"}]'
+    assert "search_notes" in (pkg / "main.py").read_text(encoding="utf-8")
+    user_prompt = prov.requests[0].messages[-1].content
+    assert "notes.json" in user_prompt
+    assert "list" in user_prompt.lower()
 
 
+def test_enhancement_blocks_unbound_local_dict_schema_and_unchanged_target(tmp_path):
+    import ast
+
+    from yok_ai.agent.state import AgentState
+    from yok_ai.agent.static_analysis import python_source_inconsistencies
+
+    broken_local = (
+        "def edit_note():\n"
+        "    notes = [n for n in notes]\n"
+        "    return notes\n"
+    )
+    issues = python_source_inconsistencies(broken_local, ast.parse(broken_local))
+    assert any("unbound local variable" in i and "notes" in i for i in issues)
+
+    # Rejection of dict-wrapper and UnboundLocalError during candidate-first, then ReAct leaving
+    # target unchanged while mutating unrelated __init__.py must fail VERIFICATION_INCOMPLETE.
+    pkg = tmp_path / "notes_app"
+    pkg.mkdir()
+    init_src = "def legacy_stub():\n    return {}\n"
+    (pkg / "__init__.py").write_text(init_src, encoding="utf-8")
+    orig_main = "def load_notes():\n    return []\n"
+    (pkg / "main.py").write_text(orig_main, encoding="utf-8")
+    (pkg / "notes.json").write_text("[]", encoding="utf-8")
+
+    dict_wrapper_cand = (
+        "import json\n"
+        "def load_notes():\n"
+        "    with open('notes.json', 'r', encoding='utf-8') as f:\n"
+        "        return json.load(f)['notes']\n"
+    )
+    cfg = YokConfig()
+    reg = ProviderRegistry()
+    prov = _ScriptedProvider(
+        [
+            f"```python\n{dict_wrapper_cand}```\n",
+            f"```python\n{broken_local}```\n",
+            f"```python\n{broken_local}```\n",
+            # ReAct fallback reads main.py cleanly then stops without modifying main.py
+            _call("read_file", path="notes_app/main.py"),
+            ChatMessage(role=Role.ASSISTANT, content="Done."),
+        ]
+    )
+    reg.register(prov, "ollama")
+    outcome = run_multi_model(
+        "Enhance the existing Notes application compatible with notes.json list schema.",
+        tmp_path,
+        cfg,
+        ModelRouter(reg, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+
+    assert outcome.execution.final_state == AgentState.FAILED
+    assert outcome.execution.evidence.verification_status == "VERIFICATION_INCOMPLETE"
+    assert (pkg / "main.py").read_text(encoding="utf-8") == orig_main
 
 
+def test_enhancement_multi_file_and_new_module_fall_back_to_react(tmp_path):
+    from yok_ai.agent.state import AgentState
+
+    # Case 1: multiple active source files -> falls back to ReAct
+    multi = tmp_path / "multi"
+    multi.mkdir()
+    (multi / "app.py").write_text("from storage import load\n", encoding="utf-8")
+    (multi / "storage.py").write_text("def load():\n    return []\n", encoding="utf-8")
+
+    cfg = YokConfig()
+    reg1 = ProviderRegistry()
+    prov1 = _ScriptedProvider(
+        [
+            _call("read_file", path="app.py"),
+            _call("write_file", path="app.py", content="from storage import load\nVERSION = 2\n"),
+            _call(
+                "write_file",
+                path="storage.py",
+                content="def load():\n    return ['updated']\n",
+            ),
+            ChatMessage(role=Role.ASSISTANT, content="Done."),
+        ]
+    )
+    reg1.register(prov1, "ollama")
+    out1 = run_multi_model(
+        "Enhance the existing application with versioned storage.",
+        multi,
+        cfg,
+        ModelRouter(reg1, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+    assert out1.execution.final_state == AgentState.COMPLETED
+    assert any(t.tool_name == "read_file" for t in out1.execution.tool_history)
+    assert "VERSION = 2" in (multi / "app.py").read_text(encoding="utf-8")
+
+    # Case 2: explicit new module requested alongside existing file -> falls back to ReAct
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "main.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    reg2 = ProviderRegistry()
+    prov2 = _ScriptedProvider(
+        [
+            _call("read_file", path="main.py"),
+            _call("write_file", path="helpers.py", content="def helper():\n    return 2\n"),
+            _call(
+                "write_file",
+                path="main.py",
+                content="from helpers import helper\ndef run():\n    return helper()\n",
+            ),
+            ChatMessage(role=Role.ASSISTANT, content="Done."),
+        ]
+    )
+    reg2.register(prov2, "ollama")
+    out2 = run_multi_model(
+        "Enhance the existing application and create helpers.py for shared helpers.",
+        single,
+        cfg,
+        ModelRouter(reg2, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+    assert out2.execution.final_state == AgentState.COMPLETED
+    assert any(t.tool_name == "read_file" for t in out2.execution.tool_history)
+    assert (single / "helpers.py").is_file()
+
+    # Case 3: referenced __init__.py (imported by main.py) remains active -> falls back to ReAct
+    ref_pkg = tmp_path / "pkg_app"
+    (ref_pkg / "pkg").mkdir(parents=True)
+    (ref_pkg / "pkg" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (ref_pkg / "pkg" / "main.py").write_text(
+        "from pkg import VALUE\ndef show():\n    return VALUE\n",
+        encoding="utf-8",
+    )
+    reg3 = ProviderRegistry()
+    prov3 = _ScriptedProvider(
+        [
+            _call("read_file", path="pkg/__init__.py"),
+            _call("write_file", path="pkg/__init__.py", content="VALUE = 2\n"),
+            _call(
+                "write_file",
+                path="pkg/main.py",
+                content="from pkg import VALUE\ndef show():\n    return VALUE + 1\n",
+            ),
+            ChatMessage(role=Role.ASSISTANT, content="Done."),
+        ]
+    )
+    reg3.register(prov3, "ollama")
+    out3 = run_multi_model(
+        "Enhance the existing application configuration.",
+        ref_pkg,
+        cfg,
+        ModelRouter(reg3, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+    assert out3.execution.final_state == AgentState.COMPLETED
+    assert any(t.tool_name == "read_file" for t in out3.execution.tool_history)
+    assert "VALUE = 2" in (ref_pkg / "pkg" / "__init__.py").read_text(encoding="utf-8")
 
 
+def test_cross_file_target_resolution_and_single_file_guard():
+    from yok_ai.agent.multi_model import resolve_repair_targets
+
+    files = {"index.html", "styles.css", "app.js", "task.json"}
+    assert resolve_repair_targets(
+        "Fix app.js TypeError and add missing HTML form elements and link styles.css.",
+        files,
+    ) == {"index.html", "styles.css", "app.js"}
+    assert resolve_repair_targets(
+        "Repair only app.js.",
+        files,
+    ) == {"app.js"}
+    assert resolve_repair_targets(
+        "Fix app.js and HTML form; do not modify styles.css or task.json.",
+        files,
+    ) == {"index.html", "app.js"}
+
+
+def test_cross_file_static_checks_dom_css_const_and_innerhtml(tmp_path: Path):
+    from yok_ai.agent.static_analysis import (
+        js_const_reassignments,
+        js_unbound_event_handlers,
+        js_unsafe_innerhtml_interpolations,
+    )
+
+    (tmp_path / "index.html").write_text(
+        "<html><body class='board'><h1>App</h1><div id='list'></div>"
+        "<script src='app.js'></script></body></html>",
+        encoding="utf-8",
+    )
+    (tmp_path / "styles.css").write_text(".board { display: grid; }\n", encoding="utf-8")
+    (tmp_path / "app.js").write_text(
+        "const items = [];\n"
+        "function render() {\n"
+        "  const list = document.getElementById('list');\n"
+        "  const form = document.getElementById('item-form');\n"
+        "  list.innerHTML = '';\n"
+        "  items.forEach(t => { list.innerHTML += `<div>${t.name}</div>`; });\n"
+        "}\n"
+        "function removeItem(id) { items = items.filter(x => x.id !== id); }\n"
+        "document.querySelector('#missing-btn').addEventListener('click', missingHandler);\n",
+        encoding="utf-8",
+    )
+
+    issues = integration_issues(tmp_path, entry_point="index.html")
+    assert any("getElementById('item-form')" in i for i in issues)
+    assert any("querySelector('#missing-btn')" in i for i in issues)
+    assert any("styles.css" in i and "not linked" in i for i in issues)
+    assert any("reassignment of const variable 'items'" in i for i in issues)
+    assert any("unsafe innerHTML" in i for i in issues)
+    assert any("unresolved event listener handler 'missingHandler'" in i for i in issues)
+
+    # Multiple local consts in separate functions must not false-positive
+    safe_js = (
+        "function a() { const title = 'x'; return title; }\n"
+        "function b() { const title = 'y'; const obj = {}; obj.x = 1; return title; }\n"
+    )
+    assert js_const_reassignments(safe_js) == []
+    assert js_unsafe_innerhtml_interpolations("el.innerHTML = '';") == []
+    assert js_unbound_event_handlers("function ok() {}\nel.addEventListener('click', ok);") == []
+
+
+def test_coherent_multi_file_generation_and_browser_entrypoint_with_json_skip(
+    tmp_path: Path, monkeypatch
+):
+    from yok_ai.agent.state import AgentState
+
+    # Planner proposes an unrequested task.json alongside web bundle -> must be skipped
+    plan = TaskPlan(
+        objective="Build board app",
+        technology_stack=["html", "css", "javascript"],
+        required_files=["index.html", "styles.css", "app.js", "task.json"],
+        entry_point="index.html",
+        module_contracts=[
+            ModuleContract(
+                file="app.js",
+                responsibility="Board state and UI",
+                exports=["init"],
+                dependencies=[],
+            )
+        ],
+        steps=["Build app"],
+    )
+    monkeypatch.setattr(
+        "yok_ai.agent.planner.TaskPlanner.generate_plan",
+        lambda *args, **kwargs: plan,
+    )
+    cfg = YokConfig()
+    reg = ProviderRegistry()
+    prov = _ScriptedProvider(
+        [
+            json.dumps(
+                {"requirements": ["UI"], "test_cases": ["manual"], "documentation": "README"}
+            ),
+            "```html\n<!DOCTYPE html><html><head>"
+            "<link rel='stylesheet' href='styles.css'></head>"
+            "<body class='board'><form id='task-form'><input id='title'></form>"
+            "<div id='list'></div><script src='app.js'></script></body></html>\n```\n",
+            "```css\n.board { margin: 0; }\n```\n",
+            # First draft has const reassignment + missing id, corrected cleanly in retry
+            "```javascript\nconst items = [];\n"
+            "function del() { items = []; }\n"
+            "document.getElementById('task-form').addEventListener('submit', del);\n```\n",
+            "```javascript\nlet items = [];\n"
+            "function del(e) { e.preventDefault(); items = []; }\n"
+            "document.getElementById('task-form').addEventListener('submit', del);\n```\n",
+            json.dumps(
+                {
+                    "complete": True,
+                    "missing_requirements": [],
+                    "integration_defects": [],
+                    "findings": [],
+                    "summary": "Verified.",
+                }
+            ),
+        ]
+    )
+    reg.register(prov, "ollama")
+    outcome = run_multi_model(
+        "Build a Kanban board application with HTML, CSS, and JavaScript using localStorage.",
+        tmp_path,
+        cfg,
+        ModelRouter(reg, cfg),
+        Mock(return_value=True),
+        max_steps=10,
+    )
+
+    assert outcome.execution.final_state == AgentState.COMPLETED
+    assert outcome.execution.evidence.verification_status == "STATICALLY_VERIFIED"
+    assert outcome.orchestration["dispatch_count"] == 1
+    assert not (tmp_path / "task.json").exists()
+    assert (tmp_path / "index.html").is_file()
+    assert (tmp_path / "styles.css").is_file()
+    assert "let items" in (tmp_path / "app.js").read_text(encoding="utf-8")
+    assert outcome.delivery["entry_point"] == "index.html"
+    assert "browser" in outcome.delivery["manual_run_instructions"].lower()
+
+
+def test_coherent_multi_file_repair_preserves_data_and_prefers_html_entry(tmp_path: Path):
+    from yok_ai.agent.state import AgentState
+
+    (tmp_path / "index.html").write_text(
+        "<html><body class='board'><script src='app.js'></script></body></html>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "styles.css").write_text(".board { padding: 8px; }\n", encoding="utf-8")
+    (tmp_path / "app.js").write_text(
+        "const items = [];\n"
+        "function clear() { items = []; }\n"
+        "document.getElementById('task-form').addEventListener('submit', clear);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "task.json").write_text('{"id": "1", "title": "Saved"}', encoding="utf-8")
+
+    cfg = YokConfig()
+    reg = ProviderRegistry()
+    prov = _ScriptedProvider(
+        [
+            "```html\n<!DOCTYPE html><html><head>"
+            "<link rel='stylesheet' href='styles.css'></head>"
+            "<body class='board'><form id='task-form'></form>"
+            "<script src='app.js'></script></body></html>\n```\n",
+            "```css\n.board { padding: 8px; }\n```\n",
+            "```javascript\nlet items = [];\n"
+            "function clear() { items = []; }\n"
+            "document.getElementById('task-form').addEventListener('submit', clear);\n```\n",
+        ]
+    )
+    reg.register(prov, "ollama")
+    outcome = run_multi_model(
+        "Fix app.js const reassignment, add missing HTML task-form, and link styles.css.",
+        tmp_path,
+        cfg,
+        ModelRouter(reg, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+
+    assert outcome.execution.final_state == AgentState.COMPLETED
+    assert outcome.execution.evidence.verification_status == "STATICALLY_VERIFIED"
+    assert (tmp_path / "task.json").read_text(encoding="utf-8") == '{"id": "1", "title": "Saved"}'
+    assert outcome.delivery["entry_point"] == "index.html"
+    assert "node app.js" not in outcome.delivery["manual_run_instructions"].lower()
+
+
+def test_coherent_multi_file_rollback_stale_denial_and_truncation(tmp_path: Path):
+    from yok_ai.agent.state import AgentState
+
+    # Case 1: Rollback on second file denial restores first file to exact original content
+    d1 = tmp_path / "rollback"
+    d1.mkdir()
+    orig_html = "<html><body>Old HTML</body></html>\n"
+    orig_js = "const x = 1; x = 2;\n"
+    (d1 / "index.html").write_text(orig_html, encoding="utf-8")
+    (d1 / "app.js").write_text(orig_js, encoding="utf-8")
+
+    def deny_second(op, paths):
+        return op == "modify" and paths == ("index.html",)
+
+    cfg = YokConfig()
+    reg1 = ProviderRegistry()
+    prov1 = _ScriptedProvider(
+        [
+            "```html\n<!DOCTYPE html><html><body><div id='x'></div>"
+            "<script src='app.js'></script></body></html>\n```\n",
+            "```javascript\nlet x = 1; x = 2;\n"
+            "document.getElementById('x');\n```\n",
+        ]
+    )
+    reg1.register(prov1, "ollama")
+    out1 = run_multi_model(
+        "Fix index.html and app.js.",
+        d1,
+        cfg,
+        ModelRouter(reg1, cfg),
+        deny_second,
+        quick=True,
+        max_steps=8,
+    )
+    assert out1.execution.final_state == AgentState.FAILED
+    assert out1.execution.evidence.authorization_blocked is True
+    assert (d1 / "index.html").read_text(encoding="utf-8") == orig_html
+    assert (d1 / "app.js").read_text(encoding="utf-8") == orig_js
+
+    # Case 2: Truncation / exhaustion leaves workspace untouched
+    d2 = tmp_path / "truncated"
+    d2.mkdir()
+    (d2 / "index.html").write_text(orig_html, encoding="utf-8")
+    (d2 / "app.js").write_text(orig_js, encoding="utf-8")
+    reg2 = ProviderRegistry()
+    prov2 = _ScriptedProvider(
+        [
+            ChatResponse(
+                message=ChatMessage(role=Role.ASSISTANT, content="<!DOCTYPE html><html><body>..."),
+                provider="ollama",
+                model=cfg.models.coder,
+                finish_reason="length",
+            ),
+            ChatResponse(
+                message=ChatMessage(role=Role.ASSISTANT, content="<!DOCTYPE html><html><body>..."),
+                provider="ollama",
+                model=cfg.models.coder,
+                finish_reason="length",
+            ),
+            ChatResponse(
+                message=ChatMessage(role=Role.ASSISTANT, content="<!DOCTYPE html><html><body>..."),
+                provider="ollama",
+                model=cfg.models.coder,
+                finish_reason="length",
+            ),
+        ]
+    )
+    reg2.register(prov2, "ollama")
+    out2 = run_multi_model(
+        "Fix index.html and app.js.",
+        d2,
+        cfg,
+        ModelRouter(reg2, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=8,
+    )
+    assert out2.execution.final_state == AgentState.FAILED
+    assert out2.execution.evidence.verification_status == "VERIFICATION_INCOMPLETE"
+    assert (d2 / "index.html").read_text(encoding="utf-8") == orig_html
+
+    # Case 3: Stale source modification during approval rolls back earlier committed files
+    d3 = tmp_path / "stale_multi"
+    d3.mkdir()
+    (d3 / "index.html").write_text(orig_html, encoding="utf-8")
+    (d3 / "app.js").write_text(orig_js, encoding="utf-8")
+
+    def stale_on_second(op, paths):
+        if op == "modify" and paths == ("app.js",):
+            (d3 / "app.js").write_text("// concurrent edit\n", encoding="utf-8")
+        return True
+
+    reg3 = ProviderRegistry()
+    prov3 = _ScriptedProvider(
+        [
+            "```html\n<!DOCTYPE html><html><body><div id='x'></div>"
+            "<script src='app.js'></script></body></html>\n```\n",
+            "```javascript\nlet x = 1; x = 2;\ndocument.getElementById('x');\n```\n",
+        ]
+    )
+    reg3.register(prov3, "ollama")
+    out3 = run_multi_model(
+        "Fix index.html and app.js.",
+        d3,
+        cfg,
+        ModelRouter(reg3, cfg),
+        stale_on_second,
+        quick=True,
+        max_steps=8,
+    )
+    assert out3.execution.final_state == AgentState.FAILED
+    assert (d3 / "index.html").read_text(encoding="utf-8") == orig_html
+    assert "concurrent edit" in (d3 / "app.js").read_text(encoding="utf-8")
+
+
+def test_repetitive_incidental_json_writes_stop_early_and_browser_no_node(
+    tmp_path: Path, monkeypatch
+):
+    from yok_ai.agent.state import AgentState
+
+    # Simulated scripted ReAct agent looping on incidental task.json instead of building code
+    plan = TaskPlan(
+        objective="Build web app",
+        technology_stack=["html", "css", "javascript"],
+        required_files=["index.html", "app.js"],
+        entry_point="index.html",
+        module_contracts=[
+            ModuleContract(file="app.js", responsibility="UI", exports=[], dependencies=[])
+        ],
+        steps=["Build app"],
+    )
+    monkeypatch.setattr(
+        "yok_ai.agent.planner.TaskPlanner.generate_plan",
+        lambda *args, **kwargs: plan,
+    )
+    cfg = YokConfig()
+    reg = ProviderRegistry()
+    prov = _ScriptedProvider(
+        [
+            json.dumps(
+                {"requirements": ["UI"], "test_cases": ["manual"], "documentation": "README"}
+            ),
+            # First call emits tool_call -> triggers probe handoff to ReAct
+            _call("write_file", path="task.json", content='{"id": "1"}'),
+            _call("write_file", path="task.json", content='{"id": "2"}'),
+            _call("write_file", path="task.json", content='{"id": "3"}'),
+            _call("write_file", path="task.json", content='{"id": "4"}'),
+            _call("write_file", path="task.json", content='{"id": "5"}'),
+        ]
+    )
+    reg.register(prov, "ollama")
+    out = run_multi_model(
+        "Build a Kanban web app.",
+        tmp_path,
+        cfg,
+        ModelRouter(reg, cfg),
+        Mock(return_value=True),
+        max_steps=15,
+    )
+    assert out.execution.final_state == AgentState.FAILED
+    assert any("repetitive" in err.lower() for err in out.execution.errors) or (
+        len([t for t in out.execution.tool_history if t.tool_name == "write_file"]) < 6
+    )
+
+    # Browser script alone on disk must not recommend `node app.js`
+    b_dir = tmp_path / "browser_only_js"
+    b_dir.mkdir()
+    (b_dir / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+    reg_b = ProviderRegistry()
+    prov_b = _ScriptedProvider(
+        [
+            "```javascript\ndocument.getElementById('app').textContent = 'hi';\n```\n"
+        ]
+    )
+    reg_b.register(prov_b, "ollama")
+    out_b = run_multi_model(
+        "Update app.js to render to DOM.",
+        b_dir,
+        cfg,
+        ModelRouter(reg_b, cfg),
+        Mock(return_value=True),
+        quick=True,
+        max_steps=6,
+    )
+    assert "node app.js" not in out_b.delivery["manual_run_instructions"].lower()
