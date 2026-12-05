@@ -147,6 +147,7 @@ def run_command(
                 orch = data["orchestrator_dispatch"]
                 click.echo(
                     f"[Orchestrator] workflow={orch.get('workflow_id')} "
+                    f"strategy={orch.get('strategy')} "
                     f"dispatches={orch.get('dispatch_count')} "
                     f"state={orch.get('state')}"
                 )
@@ -232,7 +233,12 @@ def run_command(
         if getattr(outcome, "review_warnings", None):
             click.echo("Review Warnings: " + json.dumps(outcome.review_warnings))
         status = outcome.execution.evidence.verification_status
-        delivered_statuses = {"STATICALLY_VERIFIED", "GENERATED", "GENERATED_WITH_WARNINGS"}
+        delivered_statuses = {
+            "ANALYZED",
+            "STATICALLY_VERIFIED",
+            "GENERATED",
+            "GENERATED_WITH_WARNINGS",
+        }
         if (
             not outcome.execution.is_success
             and not getattr(outcome, "filesystem_verified", False)

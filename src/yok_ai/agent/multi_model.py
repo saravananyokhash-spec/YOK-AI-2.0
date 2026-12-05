@@ -6,6 +6,7 @@ import json
 import posixpath
 import re
 import tempfile
+import textwrap
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -238,9 +239,7 @@ def is_existing_enhancement_task(
         return False
     if re.search(r"^\s*(?:build|create|generate)\s+(?:a|an)\s+(?:new\s+)?\w+", task, re.I):
         return False
-    if re.search(
-        r"\b(?:split into modules|multiple modules|create (?:a )?new file)\b", task, re.I
-    ):
+    if re.search(r"\b(?:split into modules|multiple modules|create (?:a )?new file)\b", task, re.I):
         return False
     return bool(
         re.search(
@@ -254,6 +253,71 @@ def is_existing_enhancement_task(
             re.I,
         )
     )
+
+
+def _named_function(source: str, task: str) -> tuple[str, str] | None:
+    """Return the one named definition and its indentation, excluding decorators."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    lines = source.splitlines(keepends=True)
+    matches = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and re.search(
+            rf"(?<![\w]){re.escape(node.name)}(?![\w])", task
+        ):
+            block = "".join(lines[node.lineno - 1 : node.end_lineno]).rstrip("\r\n")
+            matches.append((block, lines[node.lineno - 1][: node.col_offset]))
+    return matches[0] if len(matches) == 1 and len(matches[0][0]) <= 9000 else None
+
+
+def _symbol_replacement(block: str, indent: str, candidate: str, source: str) -> str:
+    old = ast.parse(textwrap.dedent(block)).body[0]
+    nodes = ast.parse(candidate).body
+    imports = {
+        ast.dump(n) for n in ast.parse(source).body if isinstance(n, (ast.Import, ast.ImportFrom))
+    }
+    nodes = [
+        n
+        for n in nodes
+        if not isinstance(n, (ast.Import, ast.ImportFrom)) or ast.dump(n) not in imports
+    ]
+    if len(nodes) != 1 or type(nodes[0]) is not type(old):
+        raise ValueError("Return one function definition.")
+    new = nodes[0]
+    if (
+        new.name != old.name
+        or new.decorator_list
+        or ast.dump(new.args) != ast.dump(old.args)
+        or ast.dump(new.returns or ast.Constant(None))
+        != ast.dump(old.returns or ast.Constant(None))
+    ):
+        raise ValueError("Keep the exact signature and leave decorators in place.")
+    segment = ast.get_source_segment(candidate, new)
+    replacement = textwrap.indent(segment.rstrip(), indent)
+    if replacement == block:
+        raise ValueError("Unchanged function candidate.")
+    return replacement
+
+
+def _exclusive_target(task: str) -> str | None:
+    match = re.search(
+        r"\b(?:repair|fix|modify|update|edit)\s+only\s+(?:the\s+file\s+)?"
+        r"[\x27\x22\x60]?([\w./\\-]+\.[A-Za-z0-9]+)\b",
+        task,
+        re.I,
+    )
+    if not match:
+        return None
+    # A list following "only" still denotes multiple authorized files.
+    if re.match(
+        r"[\x27\x22\x60]?\s*(?:,|and\s+)\s*[\x27\x22\x60]?[\w./\\-]+\.\w+",
+        task[match.end() :],
+        re.I,
+    ):
+        return None
+    return normalize_workspace_rel_path(match.group(1))
 
 
 def resolve_repair_targets(
@@ -285,7 +349,8 @@ def resolve_repair_targets(
         p for p in orig_sources if p not in prohibited and Path(p).name not in prohibited
     }
     affirmative = exclusion.sub("", task)
-    raw_refs = extract_task_requirements(affirmative)["files"]
+    exclusive = _exclusive_target(affirmative)
+    raw_refs = [exclusive] if exclusive else extract_task_requirements(affirmative)["files"]
     resolved_explicit: set[str] = set()
     for raw_ref in raw_refs:
         ref = normalize_workspace_rel_path(raw_ref)
@@ -313,12 +378,13 @@ def resolve_repair_targets(
             elif matches:
                 raise ValueError(f"Ambiguous repair target {ref!r}: {sorted(matches)}")
 
+    if exclusive:
+        return resolved_explicit & orig_sources
+
     non_init_sources = {
         p for p in orig_sources if not _is_unreferenced_initializer(workspace, p, orig_norm)
     } or orig_sources
-    repair_only_explicit = bool(
-        re.search(r"\b(?:fix|repair|edit|modify)\s+only\b", task, re.I)
-    )
+    repair_only_explicit = bool(re.search(r"\b(?:fix|repair|edit|modify)\s+only\b", task, re.I))
     explicit_sources = {p for p in resolved_explicit if Path(p).suffix.lower() in SOURCE_EXTENSIONS}
     if explicit_sources:
         if not repair_only_explicit and len(explicit_sources) < len(non_init_sources):
@@ -748,10 +814,8 @@ class _ControllerWorkerAgent(BaseAgent):
             self.tool_registry.authorized_artifacts = self.shared_state["repair_targets"]
             self.tool_registry.enforce_existing_only = True
         elif expected:
-            self.tool_registry.authorized_artifacts = (
-                (auth_base | set(expected))
-                if (auth_base and self.shared_state.get("had_explicit_contracts"))
-                else None
+            self.tool_registry.authorized_artifacts = set(expected) | self.shared_state.get(
+                "enhancement_sources", set()
             )
             self.tool_registry.enforce_existing_only = False
         elif task.task_id == "integration-wiring":
@@ -917,7 +981,8 @@ class _ControllerWorkerAgent(BaseAgent):
             or target_rel in getattr(self.tool_registry, "protected_tests", {})
         ):
             return None
-        if target_path.stat().st_size > 12000:
+        large = target_path.stat().st_size > 12000
+        if large and suffix != ".py":
             return None
         control = active_execution.get()
         rem_tokens = control.get_telemetry().remaining_output_tokens if control else 4096
@@ -934,11 +999,16 @@ class _ControllerWorkerAgent(BaseAgent):
             read_res = self.tool_registry.execute("read_file", {"path": target_rel}, read_ctx)
             if not read_res.success:
                 return None
-            orig_source = sanitize_secret(
-                target_path.read_text(encoding="utf-8-sig", errors="replace")
-            )
-            orig_digest = self.tool_registry.digest(target_path)
+            full_source = target_path.read_text(encoding="utf-8-sig")
             original_task = self.shared_state["original_task"]
+            symbol = _named_function(full_source, original_task) if suffix == ".py" else None
+            if large and not symbol:
+                return None
+            raw_source = textwrap.dedent(symbol[0]) if symbol else full_source
+            orig_source = sanitize_secret(raw_source)
+            if orig_source != raw_source:
+                return None
+            orig_digest = self.tool_registry.digest(target_path)
             reqs = extract_task_requirements(original_task)
             sig_list: list[str] = []
             if suffix == ".py":
@@ -1024,9 +1094,7 @@ class _ControllerWorkerAgent(BaseAgent):
                         break
             data_line = ("\n".join(data_context_lines) + "\n") if data_context_lines else ""
             if sig_list and (not enhancement_only or explicit_preserve):
-                preserve_line = (
-                    "Preserve exact callable signatures: " + ", ".join(sig_list) + ".\n"
-                )
+                preserve_line = "Preserve exact callable signatures: " + ", ".join(sig_list) + ".\n"
             elif enhancement_only:
                 preserve_line = (
                     "Deliver every requested enhancement completely in clean idiomatic code "
@@ -1056,6 +1124,13 @@ class _ControllerWorkerAgent(BaseAgent):
                 "You are an expert software engineer. Return ONLY the complete source "
                 "file inside a single fenced code block without tool calls."
             )
+            if symbol:
+                sys_prompt = "Return the revised Python function only. Keep its exact signature."
+                base_prompt = (
+                    f"Current function in {target_rel}:\n{orig_source}\n\n"
+                    + original_task
+                    + "\nApply the requested behavior. Output the replacement def only."
+                )
             target_role = "debugger" if self.client.debugger_active else "developer"
             target_model = self.client.assignments[target_role].model
             prompt_text = base_prompt
@@ -1121,12 +1196,26 @@ class _ControllerWorkerAgent(BaseAgent):
                     )
                     continue
 
+                if symbol:
+                    try:
+                        replacement = _symbol_replacement(*symbol, candidate, full_source)
+                        if full_source.count(symbol[0]) != 1:
+                            raise ValueError("Ambiguous function source.")
+                        assembled = full_source.replace(symbol[0], replacement, 1)
+                        compile(assembled, target_rel, "exec", dont_inherit=True)
+                    except (SyntaxError, ValueError) as exc:
+                        last_error = str(exc)
+                        if candidate == last_candidate:
+                            break
+                        last_candidate = candidate
+                        prompt_text = base_prompt + "\nCorrection required: " + last_error
+                        continue
                 last_candidate = candidate
                 val_errors = self._validate_candidate_source(
                     target_rel=target_rel,
                     suffix=suffix,
-                    orig_source=orig_source,
-                    candidate=candidate,
+                    orig_source=full_source,
+                    candidate=assembled if symbol else candidate,
                     original_task=original_task,
                     reqs=reqs,
                     list_json_files=list_json_files,
@@ -1145,16 +1234,22 @@ class _ControllerWorkerAgent(BaseAgent):
                     continue
 
                 commit_ctx = ToolContext(self.workspace)
+                operation = "edit_file" if symbol else "write_file"
+                args = (
+                    {"path": target_rel, "target": symbol[0], "replacement": replacement}
+                    if symbol
+                    else {"path": target_rel, "content": candidate}
+                )
                 write_res = self.tool_registry.execute(
-                    "write_file",
-                    {"path": target_rel, "content": candidate},
+                    operation,
+                    args,
                     commit_ctx,
                 )
                 tool_history.append(
                     ToolExecutionRecord(
                         step=run_result.step_count,
-                        tool_name="write_file",
-                        arguments={"path": target_rel, "content": candidate},
+                        tool_name=operation,
+                        arguments=args,
                         success=write_res.success,
                         output_summary=(write_res.output or "")[:200],
                         error=write_res.error,
@@ -1246,16 +1341,13 @@ class _ControllerWorkerAgent(BaseAgent):
         if text.count("```") % 2 == 1:
             return None, "Truncated fenced code block rejected."
         match = re.search(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", text, re.S)
-        extracted = (
-            match.group(1).strip("\r\n") if match else text
-        )
+        extracted = match.group(1).strip("\r\n") if match else text
         if not extracted:
             return None, "Empty fenced code block."
         if not match:
             first_line = text.splitlines()[0].strip().lower()
             if any(
-                first_line.startswith(p)
-                for p in ("here is", "sure", "certainly", "i have", "to ")
+                first_line.startswith(p) for p in ("here is", "sure", "certainly", "i have", "to ")
             ):
                 return None, "Candidate lacked complete fenced source block."
             if suffix == ".py" and not any(
@@ -1350,9 +1442,7 @@ class _ControllerWorkerAgent(BaseAgent):
             else ""
         )
         orig_block = (
-            f"Original {target_rel}:\n```{fence}\n{orig_source}\n```\n\n"
-            if orig_source
-            else ""
+            f"Original {target_rel}:\n```{fence}\n{orig_source}\n```\n\n" if orig_source else ""
         )
         return (
             f"{original_task}\n\n"
@@ -1534,8 +1624,7 @@ class _ControllerWorkerAgent(BaseAgent):
                 )
             if js_targets:
                 lines.append(
-                    "- Load local script(s) in HTML: "
-                    + ", ".join(Path(j).name for j in js_targets)
+                    "- Load local script(s) in HTML: " + ", ".join(Path(j).name for j in js_targets)
                 )
             lines.extend(
                 [
@@ -1564,14 +1653,16 @@ class _ControllerWorkerAgent(BaseAgent):
                 for mc in plan.module_contracts:
                     if normalize_workspace_rel_path(mc.file) in ordered_targets:
                         exp = ", ".join(mc.exports[:8]) if mc.exports else "none"
-                        deps = ", ".join(
-                            d
-                            for d in mc.dependencies[:6]
-                            if normalize_workspace_rel_path(d) in ordered_targets
-                        ) or "none"
+                        deps = (
+                            ", ".join(
+                                d
+                                for d in mc.dependencies[:6]
+                                if normalize_workspace_rel_path(d) in ordered_targets
+                            )
+                            or "none"
+                        )
                         lines.append(
-                            f"- Module {mc.file}: {mc.responsibility} "
-                            f"(exports={exp}; deps={deps})"
+                            f"- Module {mc.file}: {mc.responsibility} (exports={exp}; deps={deps})"
                         )
         if data_line:
             lines.append(data_line.strip())
@@ -1696,10 +1787,9 @@ class _ControllerWorkerAgent(BaseAgent):
                 for peer in ordered_targets:
                     if peer == current_rel:
                         continue
-                    if (
-                        cur_suf in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
-                        and Path(peer).suffix.lower() in {".css", ".scss"}
-                    ):
+                    if cur_suf in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"} and Path(
+                        peer
+                    ).suffix.lower() in {".css", ".scss"}:
                         continue
                     src = candidates.get(peer) or orig_sources.get(peer)
                     if not src:
@@ -1733,11 +1823,7 @@ class _ControllerWorkerAgent(BaseAgent):
                     if extra_errors
                     else ""
                 )
-                orig_block = (
-                    f"Current {rel}:\n```{fence}\n{orig}\n```\n\n"
-                    if orig
-                    else ""
-                )
+                orig_block = f"Current {rel}:\n```{fence}\n{orig}\n```\n\n" if orig else ""
                 prev_cand_block = (
                     f"Previous draft {rel}:\n```{fence}\n{candidates[rel][:5000]}\n```\n\n"
                     if extra_errors and rel in candidates and candidates[rel] != orig
@@ -1765,11 +1851,7 @@ class _ControllerWorkerAgent(BaseAgent):
                 )
 
                 def _retry_prompt(err_msg: str, failed: str | None) -> str:
-                    base_code = (
-                        failed
-                        if (failed and failed != orig)
-                        else (orig if orig else "")
-                    )
+                    base_code = failed if (failed and failed != orig) else (orig if orig else "")
                     if base_code and "unsafe innerHTML" in err_msg:
                         base_code = re.sub(
                             r"\.innerHTML\s*(?:\+?=)\s*`[^`]*\$\{[^`]*`",
@@ -1849,9 +1931,7 @@ class _ControllerWorkerAgent(BaseAgent):
                         return extracted
                     last_err = "; ".join(val_errs)
                     # Break greedy self-copying on repeated identical rejects using fresh context.
-                    prompt_text = _retry_prompt(
-                        last_err, None if repeated_same else last_cand
-                    )
+                    prompt_text = _retry_prompt(last_err, None if repeated_same else last_cand)
                 run_result.final_message = (
                     f"Multi-file candidate generation failed for {rel!r}: {last_err}"
                 )
@@ -2233,6 +2313,14 @@ class RoleClient(LLMClient):
                         ),
                     ),
                 ]
+            if getattr(self, "analysis_only", False):
+                for message in messages:
+                    if str(message.role) == "system":
+                        message.content = (
+                            "Answer the original question from inspected source. "
+                            "Use the supplied read tools if more evidence is needed. "
+                            "Return a substantive plain-text answer citing files and symbols."
+                        )
             recent_tools = [m for m in messages[-8:] if str(m.role) == "tool"]
             if recent_tools and "not registered" in recent_tools[-1].content:
                 messages.append(
@@ -2468,6 +2556,17 @@ def _select_execution_strategy(
     """Select COHERENT for coupled/small tasks or repairs; DISTRIBUTED for modular projects."""
     if implementation_only or len(deliverables) <= 1:
         return "COHERENT"
+    if (
+        2 <= len(deliverables) <= 6
+        and any(Path(d).suffix.lower() in {".html", ".htm"} for d in deliverables)
+        and all(
+            Path(d).suffix.lower() in {".html", ".htm", ".css", ".js", ".mjs", ".ts"}
+            and "tests" not in Path(d).parts
+            and not Path(d).name.startswith("test_")
+            for d in deliverables
+        )
+    ):
+        return "COHERENT"
     if len(deliverables) > 4:
         return "DISTRIBUTED"
     if not had_explicit_contracts and not quick:
@@ -2576,10 +2675,15 @@ def run_multi_model(
             re.I,
         )
     )
-    if not preserve_tests and re.search(
-        r"\b(?:add|extend|update|modify|change|create)\s+(?:\w+\s+){0,2}tests\b", task, re.I
+    if (
+        not _exclusive_target(task)
+        and not preserve_tests
+        and re.search(
+            r"\b(?:add|extend|update|modify|change|create)\s+(?:\w+\s+){0,2}tests\b", task, re.I
+        )
     ):
         implementation_only = False
+    implementation_only = implementation_only or bool(_exclusive_target(task))
     original_files = {
         p.relative_to(workspace).as_posix(): registry.digest(p)
         for p in entries(workspace)
@@ -2655,10 +2759,39 @@ def run_multi_model(
         else set()
     )
     enhancement_requested = enhancement_candidate and len(candidate_targets_raw) == 1
-    enhancement_multi_requested = (
-        enhancement_candidate and 2 <= len(candidate_targets_raw) <= 6
-    )
+    enhancement_multi_requested = enhancement_candidate and 2 <= len(candidate_targets_raw) <= 6
     focused_existing = implementation_only or enhancement_requested or enhancement_multi_requested
+    analysis_only = bool(
+        re.match(
+            r"\s*(?:please\s+)?(?:analy[sz]e|explain|review|summarize|inspect|plan)\b", task, re.I
+        )
+    )
+    analysis_only = (analysis_only or read_only_task) and not re.search(
+        r"\b(?:run|execute)\s+(?:(?:the|existing|all)\s+)*(?:pytest|tests?|test suite)\b",
+        task,
+        re.I,
+    )
+    if analysis_only:
+        read_only_task = True
+        requested_paths = extract_task_requirements(task)["files"]
+        registry.analysis_paths = sorted(set(requested_paths) & original_files.keys())[:3]
+        if not registry.analysis_paths:
+            registry.analysis_paths = sorted(
+                (name for name in original_files if Path(name).suffix in SOURCE_EXTENSIONS),
+                key=lambda name: (Path(name).name not in {"main.py", "cli.py", "index.html"}, name),
+            )[:2]
+        quick = True
+        focused_existing = False
+        implementation_only = False
+        client.excluded_tools.update(
+            t.name
+            for t in registry.list_tools()
+            if t.name
+            not in {"read_file", "list_directory", "search_source", "search_files", "path_exists"}
+        )
+        registry.disallowed_tools.update(client.excluded_tools)
+        client.analysis_only = True
+    registry.analysis_only = analysis_only
     registry.read_only = read_only_task
     registry.protected_files = original_files if read_only_task else {}
     registry.protected_tests = original_tests if (focused_existing or read_only_task) else {}
@@ -2668,7 +2801,7 @@ def run_multi_model(
         implementation_only
         and len(narrow_targets) == 1
         and not cloud_review
-        and re.search(r"\brepair only\b", task, re.I)
+        and _exclusive_target(task)
     ):
         quick = True
         client.debugger_active = True
@@ -2754,8 +2887,12 @@ def run_multi_model(
         )
         if read_only_task:
             prompt += (
-                " Read-only task: inspect files and run tests only; "
-                "do NOT create, edit, write, or delete any workspace files."
+                " Inspect source and answer the original question in plain text."
+                if analysis_only
+                else (
+                    " Read-only task: inspect files and run tests only; "
+                    "do NOT create, edit, write, or delete any workspace files."
+                )
             )
         elif implementation_only and re.search(r"\b(?:pytest|run (?:the )?tests)\b", task, re.I):
             prompt += (
@@ -2781,6 +2918,7 @@ def run_multi_model(
         ):
             runtime_requested = True
         registry.allow_test_creation = testing_requested and not focused_existing
+        runtime_requested = runtime_requested and not analysis_only
         registry.runtime_requested = runtime_requested
         registry.static_repair = focused_existing and not runtime_requested
         if not runtime_requested:
@@ -3009,12 +3147,7 @@ def run_multi_model(
                 return "PARTIAL", list(dict.fromkeys([*dep_errs, *cov_errs]))
             return cov_status, cov_errs
 
-        if (
-            plan is not None
-            and not focused_existing
-            and not read_only_task
-            and not filesystem_only
-        ):
+        if plan is not None and not focused_existing and not read_only_task and not filesystem_only:
             accept_plan(plan)
 
         if not re.search(r"\b(?:delete|remove|move|rename)\b", task, re.I):
@@ -3063,6 +3196,17 @@ def run_multi_model(
             narrow_targets = set(repair_targets)
         shared_state: dict = {
             "repair_targets": repair_targets,
+            "enhancement_sources": (
+                {
+                    name
+                    for name in original_files
+                    if Path(name).suffix.lower() in SOURCE_EXTENSIONS and name not in original_tests
+                }
+                if explicit_new_files
+                and not _exclusive_target(task)
+                and is_existing_enhancement_task(task, original_files, original_tests)
+                else set()
+            ),
             "enhancement_only": enhancement_requested,
             "original_task": task,
             "base_prompt": prompt,
@@ -3353,6 +3497,7 @@ def run_multi_model(
                 context=AgentContext(run_id=rec_wf.run_id, workspace=workspace),
             )
             extra_budgets.append(rec_budget)
+            wf_result = rec_res
             total_dispatches += rec_res.dispatch_count
             total_order.extend(rec_res.execution_order)
 
@@ -3561,6 +3706,8 @@ def run_multi_model(
                                 context=AgentContext(run_id=rep_wf.run_id, workspace=workspace),
                             )
                             extra_budgets.append(rep_budget)
+                            wf_result = rep_res
+                            orchestration_info["state"] = str(rep_res.state)
                             total_dispatches += rep_res.dispatch_count
                             total_order.extend(rep_res.execution_order)
                             orchestration_info["dispatch_count"] = total_dispatches
@@ -3834,6 +3981,7 @@ def run_multi_model(
             and not result.errors
             and result.final_state != AgentState.BLOCKED
             and has_mutation_success
+            and str(wf_result.state) == "COMPLETED"
         ):
             result.final_state = AgentState.COMPLETED
             result.evidence.verification_status = "VERIFIED"
@@ -3891,7 +4039,24 @@ def run_multi_model(
                 result.final_state = AgentState.FAILED
                 result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
                 result.final_message = "Partial enhancement: " + "; ".join(high_conf_defects)
-        if filesystem_verified:
+        mandatory = [
+            issue
+            for issue in objective_defects
+            if "has a placeholder body" in issue or "has an empty placeholder body" in issue
+        ]
+        if str(wf_result.state) != "COMPLETED" and result.is_success:
+            result.final_state = AgentState.FAILED
+            result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
+            result.final_message = f"Workflow ended in {wf_result.state}."
+            filesystem_verified = False
+        if mandatory:
+            result.final_state = AgentState.FAILED
+            result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
+            result.final_message = "; ".join(mandatory)
+            filesystem_verified = False
+        if analysis_only and result.is_success:
+            result.evidence.verification_status = "ANALYZED"
+        elif filesystem_verified:
             result.evidence.verification_status = "FILESYSTEM_VERIFIED"
             result.final_message = (
                 "Filesystem operations verified. Application behavior not tested."
@@ -3963,11 +4128,7 @@ def run_multi_model(
             )
         if not entry_point:
             entry_point = next(
-                (
-                    f
-                    for f in touched_files
-                    if Path(f).name in {"index.html", "main.py", "app.py"}
-                ),
+                (f for f in touched_files if Path(f).name in {"index.html", "main.py", "app.py"}),
                 next(
                     (f for f in touched_files if f.endswith((".html", ".htm"))),
                     next(
@@ -3997,9 +4158,7 @@ def run_multi_model(
                     js_src = safe_path(workspace, entry_point).read_text(
                         encoding="utf-8-sig", errors="replace"
                     )
-                    is_browser_js = bool(
-                        re.search(r"\b(?:document|window|localStorage)\.", js_src)
-                    )
+                    is_browser_js = bool(re.search(r"\b(?:document|window|localStorage)\.", js_src))
                 except Exception:
                     is_browser_js = False
         if entry_point and entry_point.endswith((".html", ".htm")):
@@ -4012,8 +4171,7 @@ def run_multi_model(
             run_hint = f"node {entry_point}"
         elif is_browser_js:
             run_hint = (
-                "Load the script from an HTML entry page in a browser "
-                "(browser DOM/storage script)."
+                "Load the script from an HTML entry page in a browser (browser DOM/storage script)."
             )
         else:
             run_hint = "Inspect workspace files and run the generated application entry point."

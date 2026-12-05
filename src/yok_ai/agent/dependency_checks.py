@@ -3,11 +3,14 @@
 import ast
 import re
 import sys
+import tomllib
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from yok_ai.agent.static_analysis import (
+    _strip_js_literals_and_comments,
     js_const_reassignments,
+    js_function_bodies,
     js_unbound_event_handlers,
     js_unsafe_innerhtml_interpolations,
     python_source_inconsistencies,
@@ -19,6 +22,8 @@ class AssetParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.paths = []
+        self.unknown_script_environment = False
+        self.html_attributes: set[str] = set()
         self.script_tags: list[tuple[str, bool]] = []
         self.style_tags: list[str] = []
         self.element_ids: set[str] = set()
@@ -27,6 +32,10 @@ class AssetParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
+        self.html_attributes.update(attr_map)
+        if tag == "script" and (not attr_map.get("src") or
+                urlsplit(attr_map["src"]).netloc or "async" in attr_map or "defer" in attr_map):
+            self.unknown_script_environment = True
         if attr_map.get("id"):
             self.element_ids.add(str(attr_map["id"]).strip())
         if attr_map.get("class"):
@@ -63,6 +72,20 @@ def dependency_issues(root):
             match = re.match(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)", line.strip())
             if match:
                 external.add(match[1].lower().replace("-", "_"))
+    manifest = safe_path(root, "pyproject.toml")
+    if manifest.is_file():
+        try:
+            declarations = (
+                tomllib.loads(manifest.read_text(encoding="utf-8-sig"))
+                .get("project", {})
+                .get("dependencies", [])
+            )
+        except (ValueError, UnicodeError):
+            declarations = []
+        for item in declarations:
+            match = re.match(r"^[A-Za-z0-9_.-]+", str(item))
+            if match:
+                external.add(match[0].lower().replace("-", "_"))
     trees = {}
     for path in files:
         if path.suffix == ".py":
@@ -95,6 +118,8 @@ def dependency_issues(root):
                 stem = base.joinpath(*module.split(".")) if module else base
                 candidates = [stem.with_suffix(".py"), stem / "__init__.py"]
                 if not relative:
+                    src_stem = root.joinpath("src", *module.split("."))
+                    candidates += [src_stem.with_suffix(".py"), src_stem / "__init__.py"]
                     candidates += [path.parent.joinpath(*module.split(".")).with_suffix(".py")]
                 candidates = [safe_path(root, str(p)) for p in candidates]
                 target = next((p for p in candidates if p in trees), None)
@@ -224,6 +249,48 @@ def _resolve_js_import(root, src_file, spec: str):
     return None
 
 
+def _classic_script_findings(page, scripts, attributes):
+    """Check blocking classic scripts in document order without loading external code."""
+    issues = []
+    seen = set()
+    sources = [(asset, text, _strip_js_literals_and_comments(text)) for asset, text in scripts]
+    declarations = [set(re.findall(r"\b(?:class|function|const|let|var)\s+([\w$]+)", code))
+                    for _, _, code in sources]
+    for i, (asset, text, code) in enumerate(sources):
+        later = set().union(*declarations[i+1:])
+        available = seen | declarations[i]
+        for match in re.finditer(r"\bnew\s+([A-Z][\w$]*)\s*\(", code):
+            name = match[1]
+            if name in available:
+                continue
+            # Only a direct, unconditional script-level initializer proves an order failure.
+            prefix = code[:match.start()]
+            direct = re.fullmatch(r"\s*(?:(?:var|let|const)\s+[\w$]+\s*=\s*)?",
+                                  prefix.split(";")[-1])
+            if name in later and direct:
+                issues.append(f"{page}: {asset} constructs {name!r} before its provider script loads")
+            elif name not in later and f"window.{name}" not in code:
+                # Browser-provided constructors cannot be ruled out from source alone.
+                issues.append(f"{asset}: verify the provider for constructor {name!r}")
+        seen.update(declarations[i])
+        for match in re.finditer(
+            r"""\b(?:const|let)\s+(\w+)\s*=\s*event\.target\.getAttribute\(['"](data-[\w-]+)['"]\);\s*if\s*\(\s*\1\s*\)""", text
+        ):
+            if match[2] not in attributes and code[match.start():].startswith(("const", "let")):
+                issues.append(f"{asset}: event binding requires {match[2]!r}, absent in {page}; "
+                              "verify dynamically supplied attributes")
+    return issues
+
+
+def mandatory_web_issue(issue: str) -> bool:
+    return any(marker in issue for marker in (
+        'requires type="module"', "unresolved relative JS import", "is not exported by",
+        "before its provider script loads", "has an empty placeholder body",
+        "cannot access ES module-scoped function", "JavaScript candidate rejected:",
+        "dereferences missing HTML id",
+    ))
+
+
 def integration_issues(
     root,
     *,
@@ -295,6 +362,7 @@ def integration_issues(
                 html_styles.add(target)
         loaded_module_scripts: list[tuple[str, str]] = []
         loaded_classic_scripts: list[str] = []
+        classic_sources = []
         for asset, is_module in parser.script_tags:
             target = safe_path(
                 root, str((root if asset.startswith("/") else hfile.parent) / asset.lstrip("/"))
@@ -303,12 +371,17 @@ def integration_issues(
                 js_text = target.read_text(encoding="utf-8-sig", errors="replace")
                 if not is_module:
                     loaded_classic_scripts.append(js_text)
-                    if re.search(r"^\s*(?:import|export)\b", js_text, re.MULTILINE):
+                    classic_sources.append((asset, js_text))
+                    cleaned = _strip_js_literals_and_comments(js_text)
+                    if re.search(r"(?:^|[;}]\s*)\s*(?:export\b|import\b(?!\s*\())", cleaned, re.M):
                         issues.append(
                             f"{hrel}: <script> loading ES module '{asset}' requires type=\"module\""
                         )
                 else:
                     loaded_module_scripts.append((asset, js_text))
+
+        if not parser.unknown_script_environment:
+            issues.extend(_classic_script_findings(hrel, classic_sources, parser.html_attributes))
 
         def _fn_def_pat(fn: str) -> str:
             return rf"\b(?:function\s+{re.escape(fn)}|(?:const|let|var)\s+{re.escape(fn)}\s*=)"
@@ -367,9 +440,7 @@ def integration_issues(
                 all_js_text,
             )
         )
-        js_created_ids.update(
-            re.findall(r"""\bid\s*=\s*['"]([A-Za-z_][\w:-]*)['"]""", all_js_text)
-        )
+        js_created_ids.update(re.findall(r"""\bid\s*=\s*['"]([A-Za-z_][\w:-]*)['"]""", all_js_text))
         known_ids = all_html_ids | js_created_ids
         for jfile in js_files:
             jrel = jfile.relative_to(root).as_posix()
@@ -391,6 +462,8 @@ def integration_issues(
                         checked_refs.add((kind, dom_id))
                         arg = dom_id if kind == "getElementById" else f"#{dom_id}"
                         issues.append(f"{jrel}: {kind}('{arg}') references missing HTML id")
+                        if re.match(r"\s*\.", jtxt[m.end():]) and not re.match(r"\s*\?\.", jtxt[m.end():]):
+                            issues.append(f"{jrel}: {kind}('{arg}') dereferences missing HTML id")
 
     # Check JS/TS imports, exported interfaces, empty/placeholder functions, and TODO comments
     for jfile in js_files:
@@ -409,17 +482,16 @@ def integration_issues(
             issues.append(f"{rel}: {js_issue}")
         if _PLACEHOLDER_COMMENT_RE.search(text):
             issues.append(f"{rel}: contains placeholder/TODO implementation comment")
-        empty_fn_re = re.compile(
-            r"\b(?:function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)|"
-            r"([A-Za-z_$][\w$]*)\s*=\s*\([^)]*\)\s*=>)\s*\{\s*(?://[^\n]*)?\s*\}"
-        )
-        for m in empty_fn_re.finditer(text):
-            fn_name = m.group(1) or m.group(2)
-            issues.append(f"{rel}: function '{fn_name}' has an empty placeholder body")
+        for name, implemented in js_function_bodies(text).items():
+            if not implemented:
+                issues.append(f"{rel}: function '{name}' has an empty placeholder body")
+        code = _strip_js_literals_and_comments(text)
         for m in re.finditer(
-            r"""\bimport\s+(?:(?P<def>[A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{(?P<named>[^}]+)\})?\s*from\s*['"](?P<spec>\.[^'"]+)['"]""",
+            r"""\b(?:import\s*(?:(?:(?:[\w$]+\s*,?\s*)?(?:\{(?P<named>[^}]+)\}|\*\s+as\s+[\w$]+)?)\s*from\s*|\(\s*)?|export\s+(?:\*|\{[^}]*\})\s+from\s*)['"](?P<spec>\.[^'"]+)['"]""",
             text,
         ):
+            if not code[m.start():].startswith(("import", "export")):
+                continue
             spec = m.group("spec")
             target = _resolve_js_import(root, jfile, spec)
             if target is None:
@@ -440,6 +512,7 @@ def integration_issues(
                         )
 
     # Check Python non-test placeholder bodies / TODOs and track internal module references
+    standalone = set()
     for pfile in py_files:
         rel = pfile.relative_to(root).as_posix()
         text = pfile.read_text(encoding="utf-8-sig", errors="replace")
@@ -449,6 +522,13 @@ def integration_issues(
             tree = ast.parse(text)
         except SyntaxError:
             continue
+        if any(
+            isinstance(n, ast.If)
+            and isinstance(n.test, ast.Compare)
+            and ast.unparse(n.test) in {"__name__ == '__main__'", "'__main__' == __name__"}
+            for n in tree.body
+        ):
+            standalone.add(pfile)
         issues.extend(f"{rel}: {issue}" for issue in python_source_inconsistencies(text, tree))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -457,6 +537,13 @@ def integration_issues(
                     for s in node.body
                     if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
                 ]
+                abstract = any(
+                    ast.unparse(d)
+                    in {"abstractmethod", "abc.abstractmethod", "overload", "typing.overload"}
+                    for d in node.decorator_list
+                )
+                if abstract:
+                    continue
                 if not stmts or all(
                     isinstance(s, ast.Pass)
                     or (
@@ -475,8 +562,13 @@ def integration_issues(
                     else ([node.module] if node.module else [])
                 )
                 for mod in mods:
-                    stem = root.joinpath(*mod.split("."))
-                    for cand in (stem.with_suffix(".py"), stem / "__init__.py"):
+                    stems = [
+                        base.joinpath(*mod.split("."))
+                        for base in (root, root / "src", pfile.parent)
+                    ]
+                    for cand in [
+                        p for stem in stems for p in (stem.with_suffix(".py"), stem / "__init__.py")
+                    ]:
                         safe = safe_path(root, str(cand))
                         if safe in py_files:
                             referenced_files.add(safe)
@@ -506,7 +598,8 @@ def integration_issues(
                 if (
                     rel in entry_candidates
                     or cfile.name in entry_candidates
-                    or cfile.name == "__init__.py"
+                    or cfile in standalone
+                    or cfile.name in {"__init__.py", "__main__.py"}
                 ):
                     continue
                 if cfile not in referenced_files:

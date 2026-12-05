@@ -1087,3 +1087,26 @@ def js_unbound_event_handlers(source: str) -> list[str]:
             continue
         issues.append(f"unresolved event listener handler {fn!r}")
     return sorted(set(issues))
+
+
+def js_function_bodies(source: str) -> dict[str, bool]:
+    """Map uniquely named block-bodied JS functions to whether they contain code."""
+    cleaned = _strip_js_literals_and_comments(source)
+    bodies = {}
+    duplicates = set()
+    for match in re.finditer(
+        r"\b(?:function\s+([\w$]+)\s*\([^()]*\)|(?:const|let|var)\s+([\w$]+)"
+        r"\s*=\s*(?:async\s+)?(?:\([^()]*\)|[\w$]+)\s*=>)\s*\{", cleaned
+    ):
+        name = match[1] or match[2]
+        if name in bodies:
+            duplicates.add(name)
+        bodies[name] = not bool(re.match(r"[\s;]*\}", cleaned[match.end():]))
+    return {name: active for name, active in bodies.items() if name not in duplicates}
+
+
+def js_behavior_regressions(original: str, candidate: str) -> list[str]:
+    previous = js_function_bodies(original)
+    return [f"implemented function {name!r} replaced with an empty body"
+            for name, active in js_function_bodies(candidate).items()
+            if not active and previous.get(name)]

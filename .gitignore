@@ -74,3 +74,7 @@ Thumbs.db
 
 # MVP local verification artifacts
 .mvp/
+
+# Studio frontend build & dependencies
+studio/node_modules/
+studio/dist/

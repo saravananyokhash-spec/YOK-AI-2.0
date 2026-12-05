@@ -2426,6 +2426,23 @@ class ReActAgent:
             extra={"agent_created_paths": result.evidence.files_created},
         )
 
+        if getattr(self.registry, "analysis_only", False) is True:
+            for path in self.registry.analysis_paths:
+                args = {"path": path, "start_line": 1, "end_line": 100}
+                inspected = self.registry.execute("read_file", args, tool_context)
+                if inspected.success:
+                    result.tool_history.append(
+                        ToolExecutionRecord(
+                            step=0,
+                            tool_name="read_file",
+                            arguments=args,
+                            success=True,
+                            output_summary="Inspected for analysis",
+                        )
+                    )
+                    self.context.add_user_message(
+                        f"Source data from {path}:\n{inspected.output[:6500]}"
+                    )
         runtime_allowed = getattr(self.registry, "runtime_requested", True)
         requires_testing = runtime_allowed and bool(task_reqs.get("tests"))
         requires_execution = runtime_allowed and bool(task_reqs.get("execution"))
@@ -2647,6 +2664,22 @@ class ReActAgent:
                     return result
 
             # Case A: Model requested tool calls
+            if (
+                getattr(self.registry, "analysis_only", False) is True
+                and not response.has_tool_calls
+                and response.content.strip()
+            ):
+                inspected = any(
+                    r.success and r.tool_name in {"read_file", "search_source"}
+                    for r in result.tool_history
+                )
+                if inspected:
+                    result.final_state = AgentState.COMPLETED
+                    result.evidence.verification_status = "VERIFIED"
+                    result.final_message = response.content.strip()
+                    return result
+                self.context.add_user_message("Inspect relevant source before answering.")
+                continue
             if response.has_tool_calls:
                 self._notify_observer(
                     AgentState.EXECUTING,

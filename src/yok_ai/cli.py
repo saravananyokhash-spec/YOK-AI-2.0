@@ -21,6 +21,7 @@ from yok_ai.config import (
     get_config_path,
     get_config_value,
     list_config_values,
+    load_config,
     load_or_create_config,
     reset_config,
     resolve_role_model,
@@ -74,6 +75,20 @@ def format_size(size_bytes: int | None) -> str:
 @click.version_option(version=__version__, prog_name="yok", message="%(prog)s version %(version)s")
 def cli() -> None:
     """YOK AI 2.0: Local autonomous AI coding agent."""
+
+
+def _resolve_effective_ask_defaults() -> tuple[str | None, str | None]:
+    """Return configured default local model and Ollama URL from YokConfig if present."""
+    try:
+        cfg_path = get_config_path()
+        if not cfg_path.is_file():
+            return None, None
+        yok_cfg = load_config()
+        model_name = yok_cfg.models.local.model.strip() if yok_cfg.models.local.model else None
+        ollama_url = yok_cfg.models.ollama_url.strip() if yok_cfg.models.ollama_url else None
+        return model_name, ollama_url
+    except Exception:
+        return None, None
 
 
 @cli.command("info")
@@ -166,9 +181,15 @@ def doctor(workspace: str | None, check_ollama: bool) -> None:
     # 3. Configuration validity check
     app_cfg: AppConfig | None = None
     try:
-        app_cfg = (
-            AppConfig(workspace=ws_path) if ws_path.exists() and ws_path.is_dir() else AppConfig()
-        )
+        resolved_model, resolved_url = _resolve_effective_ask_defaults()
+        app_cfg_kwargs: dict[str, Any] = {}
+        if ws_path.exists() and ws_path.is_dir():
+            app_cfg_kwargs["workspace"] = ws_path
+        if resolved_model:
+            app_cfg_kwargs["model"] = resolved_model
+        if resolved_url:
+            app_cfg_kwargs["ollama_base_url"] = resolved_url
+        app_cfg = AppConfig(**app_cfg_kwargs)
         cfg_msg = "[PASS] Configuration Model:  AppConfig default validation succeeded"
         click.secho(cfg_msg, fg="green")
     except ValidationError as exc:
@@ -830,11 +851,16 @@ def ask(prompt: str, model: str | None, base_url: str | None, workspace: str | N
         click.secho("Error: Prompt cannot be empty.", fg="red", err=True)
         sys.exit(1)
 
-    config_kwargs = {}
+    resolved_model, resolved_url = _resolve_effective_ask_defaults()
+    config_kwargs: dict[str, Any] = {}
     if model is not None:
         config_kwargs["model"] = model
+    elif resolved_model:
+        config_kwargs["model"] = resolved_model
     if base_url is not None:
         config_kwargs["ollama_base_url"] = base_url
+    elif resolved_url:
+        config_kwargs["ollama_base_url"] = resolved_url
     if workspace is not None:
         config_kwargs["workspace"] = workspace
 
