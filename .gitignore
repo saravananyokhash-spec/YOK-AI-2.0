@@ -40,6 +40,8 @@ htmlcov/
 # Environment and secrets
 .env
 *.env
+.env.*
+!.env.example
 *.local
 *.pem
 *.key
@@ -47,22 +49,39 @@ htmlcov/
 *.crt
 id_rsa
 id_ed25519
+credentials.json
+secrets.json
+.npmrc
+.pypirc
+.netrc
+.aws/
+.ssh/
+.gnupg/
+.kube/
 
 # Logs and runtime artifacts
 logs/*
 !logs/.gitkeep
+*.log
 traces/*
 !traces/.gitkeep
 workspaces/*
 !workspaces/.gitkeep
 
-# Temporary / scratch inspection files
+# Temporary / scratch inspection & local config files
 .yok_ai/
+.yok-ai/
+yok.toml
+.phase*/
+.stabilization/
 *.db
 *.sqlite
 *.sqlite3
 verification_*.txt
 *.tmp
+.hypothesis/
+coverage.xml
+*.cover
 
 # IDE & Editor files
 .vscode/
@@ -78,3 +97,5 @@ Thumbs.db
 # Studio frontend build & dependencies
 studio/node_modules/
 studio/dist/
+studio/dist-ssr/
+*.tsbuildinfo

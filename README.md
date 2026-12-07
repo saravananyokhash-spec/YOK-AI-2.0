@@ -1,281 +1,298 @@
-# YOK AI 2.0
+# YOK AI 2.0 & Studio
 
-> **Local Autonomous AI Software Engineering Agent**  
-> *Dual-Model Architecture • Project Contract Enforcement • Sandboxed ReAct Loop • 100% Local Execution*
+> **Local-First Autonomous Software Engineering Agent & Web IDE**
+> *Multi-Model Role Routing · Candidate-First Edits & Static Verification · FastAPI + React/Monaco Studio · ConPTY Terminal*
 
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
+[![Status: Alpha](https://img.shields.io/badge/status-alpha%20(development)-orange.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](pyproject.toml)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
-[![Tests: Pytest](https://img.shields.io/badge/tests-388%20passed-brightgreen.svg)](tests/)
-[![Milestone](https://img.shields.io/badge/milestone-Phase%202.4%20Verified-success.svg)](src/yok_ai/agent/contract.py)
 
 ---
 
 ## Overview
 
-**YOK AI 2.0** is an enterprise-grade autonomous software engineering agent designed to run entirely on local infrastructure. Powered by local Large Language Models (LLMs) via [Ollama](https://ollama.com/), YOK AI plans, writes, verifies, debugs, and delivers complete multi-file software projects without leaking code or data to external cloud services.
+**YOK AI 2.0** is an alpha-stage, local-first autonomous coding agent and interactive IDE companion (**YOK-AI Studio**) built around local LLM inference via [Ollama](https://ollama.com/).
 
-Unlike naive code generators, YOK AI separates high-level strategic reasoning from low-level execution using a **Dual-Model Architecture**. It enforces deterministic user specifications through an AST-based **Project Contract Engine**, isolates file operations within a strict **Security Sandbox**, and recovers autonomously from test failures using **Traceback-Aware Debugging**.
+The repository is organized as a unified monorepo containing:
+1. **The Python Engine & CLI (`src/yok_ai/`)**: Single-model ReAct execution, dual-model planning/coding, guarded multi-model role routing, candidate-first syntax/static checks, traceback-aware recovery, and workspace path containment.
+2. **YOK-AI Studio Backend (`src/yok_ai/studio_api/`)**: A localhost-only FastAPI bridge exposing workspace inspection, SHA-256-guarded file saves, local Ollama chat, read-only Plan runs, guarded Build runs with SSE telemetry and interactive approvals, and Windows ConPTY PowerShell terminal sessions.
+3. **YOK-AI Studio Frontend (`studio/`)**: A React 19 + TypeScript + Vite web IDE featuring Monaco Editor, file explorer/search, pending diffs, model/agent status panels, and xterm.js interactive terminal tabs.
 
----
-
-## Key Features
-
-- **Dual-Model Orchestration**: Leverages `qwen3:4b` for zero-tool structured JSON planning and `qwen2.5-coder:7b` for code generation, tool calling, and surgical refactoring.
-- **Deterministic Project Contract**: Statically parses user requirements into a formal specification (required files, directories, standalone functions, argument signatures, classes) and validates deliverables using Python's Abstract Syntax Tree (AST). Passing tests cannot mask missing deliverables or incorrect APIs.
-- **Traceback-Aware Debugging & Recovery**: Diagnoses pytest collection errors, import failures (`ModuleNotFoundError`), and runtime assertions. Formulates actionable repair directives with affected files, line numbers, and traceback context.
-- **Separation of Execution & Test Evidence**: Reliably distinguishes automated test execution (`python -m pytest`) from normal script runs (`python main.py`), preventing false test-status classifications.
-- **Sandboxed Filesystem Engine**: Robust tools for reading, writing, editing, and directory creation with strict workspace boundary enforcement (`validate_workspace_path`) to prevent path traversal attacks.
-- **Operator-Controlled Shell Authorization**: Three-tier security policy (`interactive`, `test-only`, `allow-all`) with execution timeouts and destructive command blacklisting (`rmdir /s`, `format`, `del /f`).
-- **Resilient Fallback Tool-Call Parsing**: Automatically sanitizes unescaped newlines and invalid JSON backslash escapes (e.g. `\'` in Python code literals), ensuring continuous autonomous progress even when local models bypass native tool schemas.
-- **100% Local & Air-Gapped Ready**: Connects directly to local Ollama endpoints (`http://127.0.0.1:11434`) with zero external API calls.
+> **Important Status Notice:** YOK AI 2.0 is under active development (`Development Status :: 3 - Alpha`). It is intended for local single-user developer workflows on trusted workstations and is **not production-ready** for unattended or untrusted multi-tenant use.
 
 ---
 
-## System Architecture
+## Multi-Model Architecture
+
+YOK AI 2.0 supports three execution tiers:
+
+1. **Single-Model ReAct Loop (`yok run`)**: Uses one local Ollama model (default `qwen2.5:3b`) with workspace-confined file and command tools.
+2. **Dual-Model Routing (`yok run --dual-model`)**: Separates zero-tool JSON planning (`TaskPlanner`, default `qwen3:4b`) from code authoring and test execution (`ReActAgent`, default `qwen2.5-coder:7b`).
+3. **Guarded Multi-Model Pipeline (`yok run --multi-model` & Studio Build Mode)**:
+   - Orchestrates sequential roles through `run_multi_model`, `RoleClient`, `ExecutionBudget`, and `CentralOrchestrator`.
+   - Enforces candidate-first edits and cross-file validation (Python AST/import/contract checks, HTML/CSS/JS asset and DOM wiring checks, JSON persistence schema checks, deterministic syntax repair, and bounded completeness review via `CompletenessReview`).
+   - Uses `StudioRestrictedCommandTool` inside Studio Build runs (limiting agent commands to `pytest`, `python -m pytest|unittest|py_compile`, and `node --check`), or `NativeCommandTool` / `IsolatedCommandTool` in CLI `--multi-model`.
 
 ```mermaid
-flowchart TD
-    User([User Task / Requirement]) --> CLI[YOK AI CLI / yok run]
-    CLI --> ContractExt[Project Contract Extractor]
-    ContractExt --> Contract[Deterministic Project Contract]
-    
-    subgraph Dual-Model Reasoning Loop
-        CLI --> Route{Dual-Model Enabled?}
-        Route -->|Yes| Planner[Planner: qwen3:4b]
-        Planner -->|JSON Task Plan| Controller[ReAct Agent Controller]
-        Route -->|No| Controller
-        
-        Controller --> Coder[Coder: qwen2.5-coder:7b]
-        Coder --> ToolCalls[Tool Call Dispatcher]
-    end
-    
-    subgraph Sandboxed Tool Engine
-        ToolCalls --> FileTools[Filesystem Tools: read, write, edit, mkdir]
-        ToolCalls --> ShellTool[Shell Tool: run_shell_command]
-        FileTools --> SandboxGuard[Workspace Path Validator]
-        ShellTool --> AuthGuard[Command Authorizer Policy]
-        SandboxGuard --> Workspace[(Target Workspace)]
-        AuthGuard --> Workspace
-    end
-    
-    subgraph Verification & Recovery
-        Workspace --> ASTInspect[AST Static Contract Validator]
-        Workspace --> PytestRun[Pytest Runner]
-        ASTInspect --> VerifyStatus{Full Coverage?}
-        PytestRun --> VerifyStatus
-        
-        VerifyStatus -->|Violations Detected| DiagnosticEngine[Traceback Diagnostic & Recovery]
-        DiagnosticEngine -->|Actionable Repair Instruction| Controller
-        VerifyStatus -->|All Verified| Done([COMPLETED VERIFIED])
-    end
+flowchart LR
+    UI["Studio UI (Vite / React / Monaco / xterm.js :5173)"] -- "/api HTTP + SSE + WS" --> API["Studio FastAPI Bridge (yok_ai.studio_api :8787)"]
+    CLI["YOK CLI (yok)"] --> Engine["YOK-AI 2.0 Engine (yok_ai.agent / multi_agent)"]
+    API --> Engine
+    API -- "Windows ConPTY (pywinpty)" --> PS["User PowerShell Terminal (manual only)"]
+    Engine -- "HTTP 127.0.0.1:11434" --> Ollama["Local Ollama Runtime"]
 ```
 
 ---
 
-## Model Responsibilities
+## Default Model Assignments & Role Readiness
 
-| Role | Default Model | Responsibility | Tool Access |
-|---|---|---|---|
-| **Planner** | `qwen3:4b` | Structured JSON task decomposition, dependency identification, step sequencing, verification criteria | Disabled (`tools=[]`) |
-| **Coder / Executor** | `qwen2.5-coder:7b` | ReAct reasoning, native/fallback tool calling, code authoring, pytest execution, surgical repairs | Full Tool Catalog |
-| **Single-Model Fallback** | `qwen2.5:3b` | Backward-compatible single-model mode for lightweight environments | Full Tool Catalog |
+Configuration resolves via `~/.yok-ai/config.toml` (or `%USERPROFILE%\.yok-ai\config.toml`, overrideable with `YOK_CONFIG_PATH`). Default local-only policy blocks cloud providers unless explicitly enabled and authorized in CLI (`--cloud-review --share-file`); Studio enforces local-only inference.
 
----
+| Role | Default Provider / Model | Runtime Status | Role Responsibility |
+| --- | --- | --- | --- |
+| `requirements` | `ollama` / `qwen2.5:3b` | `IMPLEMENTED` | Structured requirements & deliverable extraction (`Brief`) |
+| `architect` | `ollama` / `qwen3:4b` | `IMPLEMENTED` | Read-only zero-tool planning (`TaskPlanner`) |
+| `developer` | `ollama` / `qwen2.5-coder:7b` | `IMPLEMENTED` | Code generation, tool calls, candidate-first edits |
+| `debugger` | `ollama` / `qwen2.5-coder:7b` | `IMPLEMENTED` | Failure diagnosis, repair & recovery loops |
+| `semantic_reviewer` | Derived from `developer` (`ollama/qwen2.5-coder:7b`) | `IMPLEMENTED` | Bounded completeness review (`CompletenessReview`) |
+| `qa` | `openai` / `gpt-6-luna` | `PARTIAL` (Cloud Gate Only) | Advisory `--cloud-review` CLI gate only; disabled in local-only mode & Studio |
+| `documentation` | `ollama` / `qwen2.5:3b` | `NOT IMPLEMENTED` | Configuration slot only; no active runtime handler |
 
-## Tool Catalog
-
-| Tool Name | Responsibility | Parameters |
-|---|---|---|
-| `create_directory` | Creates directories with `parents` and `exist_ok` semantics | `path` (required), `parents`, `exist_ok` |
-| `read_file` | Reads workspace file contents (full or line range) | `path` (required), `start_line`, `end_line` |
-| `write_file` | Creates or overwrites files, automatically creating parent directories | `path` (required), `content` (required), `overwrite` |
-| `edit_file` | Surgically replaces exact target strings within existing files | `path` (required), `target` (required), `replacement` (required), `replace_all` |
-| `list_directory` | Lists workspace entries (ignores `.git`, `.venv`, `__pycache__`) | `path`, `recursive`, `max_entries` |
-| `search_files` | Searches text or regex patterns across workspace files | `pattern` (required), `path`, `regex`, `case_sensitive` |
-| `run_shell_command` | Executes shell commands restricted inside the workspace | `command` (required), `timeout` |
+> **Fallback / Single-Model Defaults:** CLI `yok ask` and single-model `yok run` default to `qwen2.5:3b` (`models.local.model` in `YokConfig`), while `AppConfig` uses `qwen2.5-coder:3b`. Use `yok status`, `yok agents`, and `yok models` to inspect live readiness and installed Ollama models.
 
 ---
 
-## Prerequisites
+## Local Ollama Requirements
 
-- **Operating System**: Windows 10/11, Linux, or macOS.
-- **Python**: Version `3.11`, `3.12`, or `3.13`.
-- **Ollama**: Locally installed and running ([ollama.com](https://ollama.com/)).
+- **Ollama**: Install from [ollama.com](https://ollama.com/) and run locally on `http://127.0.0.1:11434`:
+  ```powershell
+  ollama serve
+  ```
+- **Recommended Local Models** (for default multi-model pipeline and Studio):
+  ```powershell
+  ollama pull qwen2.5:3b
+  ollama pull qwen3:4b
+  ollama pull qwen2.5-coder:7b
+  ```
+- **Hardware Sizing**: Running `qwen2.5-coder:7b` alongside smaller helper models typically requires **8 GB+ VRAM** (or **16 GB+ unified/system RAM** for CPU/hybrid offload).
 
 ---
 
-## Installation & Setup
+## Repository Structure
 
-### 1. Clone Repository
+```text
+YOK-AI-2.0/
+├── src/yok_ai/
+│   ├── agent/               # ReAct controller, planner, contracts, recovery, static analysis
+│   ├── llm/                 # Ollama, OpenAI, and Gemini client adapters & ModelRouter
+│   ├── multi_agent/         # CentralOrchestrator, registry, budgets, checkpoints, specialists
+│   ├── studio_api/          # FastAPI Studio backend, SSE run manager, ConPTY PowerShell terminal
+│   ├── tools/               # Workspace-sandboxed filesystem, shell, isolated, and native tools
+│   ├── capabilities.py      # Shared agent/role capability & Ollama readiness resolver
+│   ├── cli.py               # Click CLI (`yok`)
+│   ├── config.py            # TOML configuration (`YokConfig`) and runtime `AppConfig`
+│   └── mvp_cli.py           # Guarded multi-model CLI runner (`yok run --multi-model`)
+├── studio/                  # React 19 + TypeScript + Vite + Monaco + xterm.js Studio frontend
+│   ├── src/                 # UI components, Studio API/SSE/WS client, state & types
+│   ├── public/              # Static icons
+│   ├── package.json         # Frontend scripts & dependencies
+│   ├── package-lock.json    # Locked npm dependency graph (`npm ci`)
+│   ├── vite.config.ts       # Local dev server (127.0.0.1:5173) + `/api` proxy to :8787
+│   └── README.md            # Studio-specific setup & architecture notes
+├── tests/
+│   ├── unit/                # Mocked unit tests for agent, tools, config, CLI & Studio API
+│   ├── acceptance/          # Deterministic acceptance suites
+│   └── integration/         # Integration & gated live Ollama tests
+├── scripts/                 # Helper acceptance evaluation scripts
+├── pyproject.toml           # Python packaging, optional `[dev]`/`[studio]` extras, Pytest & Ruff config
+├── .env.example             # Reference environment variable template (unwired `YOK_*` placeholders noted below)
+├── .gitignore               # Exclusion rules for venv, node_modules, dist, logs, traces, workspaces
+└── README.md
+```
+
+---
+
+## Installation & Python Environment Setup
+
+All setup commands below are portable and assume you are inside the cloned repository root (no fixed drive letters required).
+
+### Prerequisites
+
+- **Python**: `>=3.11,<3.14` (3.11, 3.12, or 3.13)
+- **Node.js & npm**: Tested with Node.js `v24.14.0` and npm `11.9.0` (required for Studio frontend)
+- **Ollama**: Installed and reachable at `http://127.0.0.1:11434`
+- **OS Notes**: Engine CLI and Studio frontend work on Windows, Linux, and macOS. Studio's **interactive integrated PowerShell terminal** (`ConPTY` via `pywinpty` + `powershell.exe`) requires **Windows 10/11**.
+
+### 1. Clone and Check Out the Studio Integration Branch
 
 ```powershell
 git clone https://github.com/saravananyokhash-spec/YOK-AI-2.0.git
 cd YOK-AI-2.0
+git checkout self-development
 ```
 
-### 2. Configure Virtual Environment (Windows)
+*(Once `self-development` is merged into `main`, omit `git checkout self-development`.)*
 
+### 2. Create and Activate a Virtual Environment
+
+**Windows (PowerShell):**
 ```powershell
-# Create virtual environment
 python -m venv .venv
-
-# Activate virtual environment
 .\.venv\Scripts\Activate.ps1
 ```
 
-*(On Linux / macOS, run `python3 -m venv .venv && source .venv/bin/activate`)*
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
 
-### 3. Install Package and Dependencies
+### 3. Install Python Engine, Dev Tools, and Studio Backend
 
 ```powershell
 python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,studio]"
 ```
 
-### 4. Pull Local Ollama Models
+*(Install `.[dev]` only if you do not need the FastAPI/Uvicorn Studio backend.)*
 
-Start the Ollama daemon if not already running:
+### 4. Install Studio Frontend Dependencies
 
 ```powershell
-ollama serve
+cd studio
+npm ci
+cd ..
 ```
-
-In a separate terminal, pull the recommended dual-model pair:
-
-```powershell
-ollama pull qwen3:4b
-ollama pull qwen2.5-coder:7b
-```
-
-*(Optional single-model fallback: `ollama pull qwen2.5:3b`)*
 
 ---
 
 ## CLI Usage
 
-The agent CLI is accessed via `yok` or `python -m yok_ai.cli`:
-
-### Verify Environment & Models
+Verify installation, models, and role readiness via `yok` (or `python -m yok_ai.cli`):
 
 ```powershell
-# Check version
 yok --version
-
-# Run full system diagnostics
-yok doctor
-
-# List installed Ollama models
-yok models
-
-# Display resolved configuration
-yok info
+yok status
+yok doctor --check-ollama
+yok models status
+yok agents status
+yok config path
+yok config show
 ```
 
-### Direct Model Query (`ask`)
+### Direct Query & Single/Dual-Model Runs
 
 ```powershell
-yok ask -m qwen2.5-coder:7b "Write a Python function to check prime numbers."
+# Direct prompt without tool execution
+yok ask -m qwen2.5-coder:7b "Write a Python function to validate email syntax."
+
+# Single-model autonomous run in a target workspace
+yok run -w ./workspaces/demo --authorizer-policy test-only "Create calc.py and test_calc.py, then run pytest."
+
+# Dual-model routing (architect planner + developer coder)
+yok run --dual-model -w ./workspaces/demo --authorizer-policy test-only "Build a modular CLI calculator."
 ```
+
+### Guarded Multi-Model Runs (`--multi-model`)
+
+```powershell
+yok run --multi-model --local-only -w ./workspaces/demo --max-steps 40 "Build a Python expense tracker with pytest tests."
+```
+
+Useful `--multi-model` options:
+- `--local-only`: Enforces strictly local Ollama inference (default behavior).
+- `--quick`: Skips full requirements/planning phases for tiny tasks.
+- `--strict-verification`: Enables strict semantic verification gating.
+- `--execution-image native|<image>`: Selects `NativeCommandTool` (`native`) or container execution (`IsolatedCommandTool`).
+- `--approve-command "..."` / `--approve-operation '["modify","app.py"]'`: Pre-authorizes exact commands or path grants.
 
 ---
 
-## Autonomous Task Execution (`run`)
+## Studio Startup & Usage
 
-### Dual-Model Autonomous Task (Recommended)
+### 1. Start Studio Backend (FastAPI)
 
-Run the autonomous agent with `qwen3:4b` planning and `qwen2.5-coder:7b` execution in an isolated workspace:
+From the repository root with your virtual environment activated:
 
 ```powershell
-yok run --dual-model `
-  --authorizer-policy allow-all `
-  -w ./workspaces/my_project `
-  -s 30 `
-  -d `
-  "Build a Math Utilities package in math_pkg/.
-   Required files:
-   - math_pkg/operations.py
-   - math_pkg/main.py
-   - math_pkg/tests/test_operations.py
-
-   Requirements:
-   Implement standalone functions in math_pkg/operations.py:
-   1. add(a, b): Returns the sum of a and b.
-   2. multiply(a, b): Returns the product of a and b.
-   
-   In math_pkg/tests/test_operations.py:
-   - Write at least 4 discoverable pytest tests importing from math_pkg.operations.
-   - Verify tests with pytest. Run math_pkg/main.py to verify output."
+python -m yok_ai.studio_api --host 127.0.0.1 --port 8787 --workspace .
 ```
 
-### CLI Execution Flags
+- `--host` defaults to `127.0.0.1` and strictly refuses non-loopback addresses (`127.0.0.1`, `localhost`, `::1` only).
+- `--port` defaults to `8787`.
+- `--workspace` sets the initial active project directory (defaults to the current working directory).
+- FastAPI interactive docs are available locally at `http://127.0.0.1:8787/api/docs`.
 
-| Flag | Short | Description | Default |
-|---|---|---|---|
-| `--dual-model` | | Enables dual-model routing (`qwen3:4b` planner, `qwen2.5-coder:7b` coder) | `False` |
-| `--workspace` | `-w` | Target workspace directory | Current Directory |
-| `--max-steps` | `-s` | Maximum reasoning and execution step budget | `30` |
-| `--authorizer-policy` | | Command authorization policy: `interactive`, `test-only`, or `allow-all` | `interactive` |
-| `--auto-approve` | `-y` | Automatically approve safe test commands (shorthand for `test-only`) | `False` |
-| `--diagnostics` | `-d` | Displays structured step-by-step diagnostic records | `False` |
-| `--model` | `-m` | Model name override for single-model mode | `qwen2.5:3b` |
-| `--base-url` | `-b` | Ollama server origin URL | `http://127.0.0.1:11434` |
+> **Note on `YOK_STUDIO_TOKEN`:** If `YOK_STUDIO_TOKEN` is set in the backend environment, mutating/API requests require `X-YOK-Studio-Token` and WebSocket connections require `studio_token`. Because the bundled React client does not prompt for or attach `YOK_STUDIO_TOKEN` automatically, leave `YOK_STUDIO_TOKEN` unset during normal local UI sessions.
 
----
+### 2. Start Studio Frontend (Vite Dev Server)
 
-## Security & Sandboxing Architecture
-
-1. **Path Boundary Validation**: Every filesystem call validates target paths with `validate_workspace_path`. Any attempt to access files outside the workspace root (e.g. `../../etc/passwd` or `C:\Windows`) raises an immediate `ToolSecurityError`.
-2. **Three-Tier Command Authorization**:
-   - `interactive`: Prompts operator on standard input before executing any shell command.
-   - `test-only`: Automatically permits read-only test commands (`pytest`, `python -m unittest`) while prompting for all other commands.
-   - `allow-all`: Headless mode for automated CI/CD pipelines and acceptance tests.
-3. **Execution Constraints**: Shell commands are executed with configurable timeouts (default: 30s) and blacklisted destructive patterns (`rmdir /s`, `format`, `del /f`).
-
----
-
-## Development & Testing
-
-YOK AI includes a comprehensive regression test suite:
+In a second terminal:
 
 ```powershell
-# Run full test suite (388+ tests)
+cd studio
+npm run dev
+```
+
+Open **`http://127.0.0.1:5173`** in your browser. Vite binds `127.0.0.1:5173` and proxies all `/api/*` HTTP, SSE (`/api/runs/{run_id}/events`), and WebSocket (`/api/terminals/{session_id}/ws`) traffic to `http://127.0.0.1:8787`.
+
+> **Production Build Note:** Running `npm run build` compiles `studio/dist/`, which can be previewed with `npm run preview` (remember `/api` proxy applies to Vite dev mode; `yok_ai.studio_api` exposes `/api/*` only and does not serve static frontend assets). See [studio/README.md](studio/README.md) for Studio-specific details.
+
+### 3. Workspace Selection
+
+- Set an initial workspace at launch with `--workspace /path/to/project`, **or** switch workspaces in the Studio Explorer sidebar input (`POST /api/workspace/select`).
+- Workspace switching is rejected if a Build run is actively executing (`409 Conflict`), if the directory does not exist (`404`), or if a bare filesystem drive root (e.g., `C:\` or `/`) is selected (`403`).
+- Studio hides `.git`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.mvp`, `.yok_ai`, `.env*`, and credential files from the workspace tree and rejects reads/writes targeting them.
+
+---
+
+## Testing & Verification
+
+### Backend Checks (from repository root)
+
+```powershell
+# Full unit, acceptance, and integration test suite
+# (tests/integration/test_ollama_live.py skips unless live Ollama acceptance is configured)
 python -m pytest -q
 
-# Run project contract regression tests
-python -m pytest tests/unit/test_project_contract.py -v
-
-# Run traceback debugging and recovery tests
-python -m pytest tests/unit/test_traceback_debugging_recovery.py -v
-
-# Run code style & lint checks
+# Ruff lint checks
 python -m ruff check .
+
+# Optional formatting verification
 python -m ruff format --check .
 ```
 
----
+### Frontend Checks (from `studio/`)
 
-## Project Status & Roadmap
-
-- [x] **Phase 1.0**: Dual-Model Configuration & Pydantic Schema Baseline.
-- [x] **Phase 2.0**: Safe Dual-Model Routing (`qwen3:4b` planner + `qwen2.5-coder:7b` executor).
-- [x] **Phase 2.1**: Execution & Test Evidence Classification Separation.
-- [x] **Phase 2.2**: Pytest Failure Classification & Import Resolution Diagnostics.
-- [x] **Phase 2.3**: Traceback-Aware Debugging & Automated Recovery Loops.
-- [x] **Phase 2.4**: Project Contract & AST-Based Requirement Enforcement.
-- [ ] **Phase 3.0**: Multi-Turn Human-in-the-Loop Clarification Engine.
-- [ ] **Phase 3.1**: Git Worktree Sandboxing & Automated Rollback.
-- [ ] **Phase 3.2**: MCP (Model Context Protocol) Server Integration.
+```powershell
+npm run lint
+npx tsc -b
+npm run build
+```
 
 ---
 
-## Known Limitations
+## Security Limitations
 
-- **Local GPU Memory**: Running `qwen2.5-coder:7b` comfortably requires at least 8 GB of VRAM or 16 GB of unified system RAM.
-- **Context Window**: Long reasoning trajectories can approach local context limits (default: 16,384 tokens). The controller employs proactive message trimming to prevent overflow.
+- **Workspace Sandbox & TOCTOU Notice (`src/yok_ai/tools/sandbox.py`, `src/yok_ai/tools/mvp.py`):** Path validation rejects parent traversal (`..`), symlinks/junctions, NTFS Alternate Data Streams (`:`), Windows reserved device names (`CON`, `NUL`, `AUX`, etc.), hard links, and protected credential/internal paths (`.git`, `.yok_ai`, `.env*`, `*.pem`, `*.key`, `credentials.json`, `secrets.json`, etc.). Checks occur before file open/write, so concurrent external processes modifying directory entries remain subject to theoretical TOCTOU race conditions without OS-level containerization.
+- **Integrated Studio Terminal Is NOT Sandboxed (`src/yok_ai/studio_api/terminal.py`):** User-opened PowerShell ConPTY tabs run directly under the **current Windows user's OS permissions**. While isolated from autonomous AI agents (agents cannot invoke or inject into interactive terminal tabs), manual commands executed there affect your host environment.
+- **CLI Shell Authorization (`--authorizer-policy allow-all` / `YOK_SHELL_APPROVE=1` / `yok.toml`):** Standard `RunShellCommandTool` uses `shell=True`; enabling `allow-all` or `auto_approve = true` disables interactive confirmation prompts and should only be used in disposable workspaces or controlled test suites. Prefer `test-only`, interactive prompts, `--multi-model` (`NativeCommandTool` / `IsolatedCommandTool`), or Studio Build (`StudioRestrictedCommandTool`).
+- **Local-Only Exposure Model:** Studio enforces loopback bind hosts, `Host`/`Origin` regex checks, anti-CSRF header (`X-YOK-Studio-Request: 1`), and per-session WebSocket tokens (`ws_token`). Never reverse-proxy Studio onto public or untrusted shared networks.
+
+---
+
+## Known Application-Generation & Command-Execution Limitations
+
+- **Small Local Model Reliability:** Local 3B–7B models can still hallucinate APIs, exhaust step/token budgets, or produce incomplete multi-file frontend/backend logic despite static checks and deterministic syntax repair.
+- **Static vs. Runtime Web Verification:** Fresh web/HTML/CSS/JS apps without an automated test runner generally reach at most `STATICALLY_VERIFIED` or `GENERATED_WITH_WARNINGS` rather than full live browser DOM execution (`VERIFIED` requires passing runtime verification).
+- **Studio Build Command Allowlist:** For safety, Studio Build runs restrict agent shell execution (`StudioRestrictedCommandTool`) to `pytest`, `python -m pytest|unittest|py_compile`, and `node --check`. Shell operators (`&&`, `||`, `;`, `|`, redirects), interactive stdin, and automatic launching of generated apps/dev servers are blocked; start generated applications manually in the terminal or external shell.
+- **Platform Support for Integrated Terminal:** Studio's ConPTY terminal endpoints (`/api/terminals*`) require Windows and `pywinpty` and return HTTP `501` on Linux/macOS.
+- **Multi-Agent Role Completeness:** The `documentation` role is not implemented, and `qa` exists only as an optional cloud-review CLI gate (`--cloud-review --share-file`), disabled in local-only and Studio execution.
+- **Environment Variable Template (`.env.example`):** Only `YOK_CONFIG_PATH`, `YOK_SHELL_APPROVE`, `YOK_STUDIO_TOKEN`, `OPENAI_API_KEY`, and `GEMINI_API_KEY` are currently read from the environment by runtime code; `YOK_MODEL`, `YOK_OLLAMA_BASE_URL`, `YOK_MAX_STEPS`, `YOK_REQUEST_TIMEOUT`, and `YOK_WORKSPACE` in `.env.example` are placeholder documentation entries not yet wired into `YokConfig` / `AppConfig` loading—use CLI flags or TOML config (`~/.yok-ai/config.toml`) instead.
 
 ---
 
 ## License
 
-This project is licensed under the MIT License — see [pyproject.toml](pyproject.toml) for details.
+Licensed under the MIT License — see [pyproject.toml](pyproject.toml).
