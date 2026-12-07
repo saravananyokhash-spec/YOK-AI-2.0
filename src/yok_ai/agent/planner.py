@@ -89,6 +89,9 @@ RULES:
 14. For browser HTML/CSS/JS applications using localStorage or in-memory state, NEVER plan
     incidental sample JSON files (e.g. task.json, data.json) unless the user explicitly names one;
     keep entry_point as the HTML file (e.g. index.html) and required_files focused on HTML/CSS/JS.
+15. For browser web applications, define matching HTML element IDs, CSS classes, DOM event bindings
+    (use valid event names like 'click', 'submit', 'input'—never 'onclick'), and place scripts at
+    the end of <body> or use <script type="module" ...>/<script ... defer>.
 """
 
 

@@ -9,35 +9,86 @@ from urllib.parse import urlsplit
 
 from yok_ai.agent.static_analysis import (
     _strip_js_literals_and_comments,
+    inspect_workspace_json_schemas,
     js_const_reassignments,
+    js_delimiter_split_key_collisions,
+    js_event_listener_issues,
     js_function_bodies,
+    js_swap_recalculation_warnings,
+    js_top_level_dom_lookup_ids,
     js_unbound_event_handlers,
     js_unsafe_innerhtml_interpolations,
+    json_persistence_issues,
     python_source_inconsistencies,
 )
 from yok_ai.tools.mvp import entries, safe_path
+
+_CONTAINER_TAGS = frozenset(
+    {"div", "main", "section", "header", "footer", "aside", "article", "nav", "span"}
+)
 
 
 class AssetParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.paths = []
+        self.body_tags: list[str] = []
+        self.body_text = False
+        self.has_interactive_or_content = False
+        self.in_body = False
+        self.in_script = False
         self.unknown_script_environment = False
         self.html_attributes: set[str] = set()
         self.script_tags: list[tuple[str, bool]] = []
+        self.script_tags_meta: list[tuple[str, bool, bool, bool, int]] = []
         self.style_tags: list[str] = []
         self.element_ids: set[str] = set()
+        self.id_positions: dict[str, int] = {}
+        self.buttons: list[tuple[str | None, str, str | None, bool]] = []
+        self._form_stack: list[str | None] = []
+        self._node_seq: int = 0
+        self.container_ids: set[str] = set()
         self.element_classes: set[str] = set()
         self.inline_handlers: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag, attrs):
+        self._node_seq += 1
+        tag_low = tag.lower()
+        if tag_low == "body":
+            self.in_body = True
+        elif tag_low in {"script", "style"}:
+            self.in_script = True
+        elif self.in_body:
+            self.body_tags.append(tag)
+            if tag_low not in _CONTAINER_TAGS:
+                self.has_interactive_or_content = True
         attr_map = dict(attrs)
         self.html_attributes.update(attr_map)
-        if tag == "script" and (not attr_map.get("src") or
-                urlsplit(attr_map["src"]).netloc or "async" in attr_map or "defer" in attr_map):
+        if tag_low == "form":
+            fid = str(attr_map.get("id", "")).strip() or None
+            self._form_stack.append(fid)
+        if tag_low == "button":
+            btn_id = str(attr_map.get("id", "")).strip() or None
+            default_btn = "submit" if self._form_stack else "button"
+            btn_type = str(attr_map.get("type", default_btn)).strip().lower()
+            has_inline = any(
+                k.lower().startswith("on") and bool(v and v.strip()) for k, v in attrs
+            )
+            parent_form = self._form_stack[-1] if self._form_stack else None
+            self.buttons.append((btn_id, btn_type, parent_form, has_inline))
+        if tag_low == "script" and (
+            not attr_map.get("src")
+            or urlsplit(attr_map["src"]).netloc
+            or "async" in attr_map
+            or "defer" in attr_map
+        ):
             self.unknown_script_environment = True
         if attr_map.get("id"):
-            self.element_ids.add(str(attr_map["id"]).strip())
+            cid = str(attr_map["id"]).strip()
+            self.element_ids.add(cid)
+            self.id_positions.setdefault(cid, self._node_seq)
+            if tag_low in _CONTAINER_TAGS:
+                self.container_ids.add(cid)
         if attr_map.get("class"):
             self.element_classes.update(str(attr_map["class"]).split())
         for attr_name, attr_val in attrs:
@@ -47,19 +98,37 @@ class AssetParser(HTMLParser):
                 )
                 if m:
                     self.inline_handlers.append((attr_name.lower(), m.group(1)))
-        key = {"script": "src", "img": "src", "link": "href"}.get(tag)
+        key = {"script": "src", "img": "src", "link": "href"}.get(tag_low)
         value = attr_map.get(key, "")
         parsed = urlsplit(value)
         if value and not parsed.scheme and not parsed.netloc and parsed.path:
             self.paths.append(parsed.path)
-            if tag == "script":
+            if tag_low == "script":
                 is_module = str(attr_map.get("type", "")).strip().lower() == "module"
+                has_defer = "defer" in attr_map
+                has_async = "async" in attr_map
                 self.script_tags.append((parsed.path, is_module))
-            elif tag == "link" and (
+                self.script_tags_meta.append(
+                    (parsed.path, is_module, has_defer, has_async, self._node_seq)
+                )
+            elif tag_low == "link" and (
                 "stylesheet" in str(attr_map.get("rel", "")).lower()
                 or parsed.path.lower().endswith(".css")
             ):
                 self.style_tags.append(parsed.path)
+
+    def handle_endtag(self, tag):
+        tag_low = tag.lower()
+        if tag_low == "body":
+            self.in_body = False
+        elif tag_low in {"script", "style"}:
+            self.in_script = False
+        elif tag_low == "form" and self._form_stack:
+            self._form_stack.pop()
+
+    def handle_data(self, text):
+        if self.in_body and not self.in_script and text.strip():
+            self.body_text = True
 
 
 def dependency_issues(root):
@@ -115,6 +184,11 @@ def dependency_issues(root):
                 if relative:
                     for _ in range(node.level - 1):
                         base = base.parent
+                    if base == root or not base.is_relative_to(root):
+                        issues.append(
+                            f"{path.relative_to(root)}: relative import beyond package root"
+                        )
+                        continue
                 stem = base.joinpath(*module.split(".")) if module else base
                 candidates = [stem.with_suffix(".py"), stem / "__init__.py"]
                 if not relative:
@@ -129,6 +203,22 @@ def dependency_issues(root):
                         "provide the local module or declare the external dependency"
                     )
                     continue
+                if target == path and node in tree.body and isinstance(node, ast.ImportFrom):
+                    # A later top-level definition cannot be imported during module initialization.
+                    for alias in node.names:
+                        definitions = [
+                            stmt.lineno
+                            for stmt in tree.body
+                            if isinstance(
+                                stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                            )
+                            and stmt.name == alias.name
+                        ]
+                        if definitions and min(definitions) > node.lineno:
+                            issues.append(
+                                f"{path.relative_to(root)}: circular self-import of {alias.name!r} "
+                                "before its definition"
+                            )
                 if isinstance(node, ast.ImportFrom):
                     exported = {
                         n.id
@@ -145,10 +235,13 @@ def dependency_issues(root):
                     for n in trees[target].body:
                         if isinstance(n, (ast.Import, ast.ImportFrom)):
                             exported.update(a.asname or a.name.split(".")[0] for a in n.names)
+                    if "__getattr__" in exported:
+                        continue
                     for alias in node.names:
                         if alias.name != "*" and alias.name not in exported:
                             child = safe_path(root, str(target.parent / (alias.name + ".py")))
-                            if not child.is_file():
+                            package = child.with_suffix("") / "__init__.py"
+                            if not child.is_file() and not package.is_file():
                                 issues.append(
                                     f"{path.relative_to(root)}: unresolved interface "
                                     f"{module}.{alias.name}"
@@ -254,41 +347,134 @@ def _classic_script_findings(page, scripts, attributes):
     issues = []
     seen = set()
     sources = [(asset, text, _strip_js_literals_and_comments(text)) for asset, text in scripts]
-    declarations = [set(re.findall(r"\b(?:class|function|const|let|var)\s+([\w$]+)", code))
-                    for _, _, code in sources]
+    declarations = [
+        set(re.findall(r"\b(?:class|function|const|let|var)\s+([\w$]+)", code))
+        for _, _, code in sources
+    ]
     for i, (asset, text, code) in enumerate(sources):
-        later = set().union(*declarations[i+1:])
+        later = set().union(*declarations[i + 1 :])
         available = seen | declarations[i]
         for match in re.finditer(r"\bnew\s+([A-Z][\w$]*)\s*\(", code):
             name = match[1]
             if name in available:
                 continue
             # Only a direct, unconditional script-level initializer proves an order failure.
-            prefix = code[:match.start()]
-            direct = re.fullmatch(r"\s*(?:(?:var|let|const)\s+[\w$]+\s*=\s*)?",
-                                  prefix.split(";")[-1])
-            if name in later and direct:
-                issues.append(f"{page}: {asset} constructs {name!r} before its provider script loads")
+            prefix = code[: match.start()]
+            direct = re.fullmatch(
+                r"\s*(?:(?:var|let|const)\s+[\w$]+\s*=\s*)?", prefix.split(";")[-1]
+            )
+            if name in later and direct and prefix.count("{") == prefix.count("}"):
+                issues.append(
+                    f"{page}: {asset} constructs {name!r} before its provider script loads"
+                )
             elif name not in later and f"window.{name}" not in code:
                 # Browser-provided constructors cannot be ruled out from source alone.
                 issues.append(f"{asset}: verify the provider for constructor {name!r}")
         seen.update(declarations[i])
         for match in re.finditer(
-            r"""\b(?:const|let)\s+(\w+)\s*=\s*event\.target\.getAttribute\(['"](data-[\w-]+)['"]\);\s*if\s*\(\s*\1\s*\)""", text
+            r"""\b(?:const|let)\s+(\w+)\s*=\s*event\.target\.getAttribute\(['"](data-[\w-]+)['"]\);\s*if\s*\(\s*\1\s*\)""",
+            text,
         ):
-            if match[2] not in attributes and code[match.start():].startswith(("const", "let")):
-                issues.append(f"{asset}: event binding requires {match[2]!r}, absent in {page}; "
-                              "verify dynamically supplied attributes")
+            if match[2] not in attributes and code[match.start() :].startswith(("const", "let")):
+                issues.append(
+                    f"{asset}: event binding requires {match[2]!r}, absent in {page}; "
+                    "verify dynamically supplied attributes"
+                )
     return issues
 
 
 def mandatory_web_issue(issue: str) -> bool:
-    return any(marker in issue for marker in (
-        'requires type="module"', "unresolved relative JS import", "is not exported by",
-        "before its provider script loads", "has an empty placeholder body",
-        "cannot access ES module-scoped function", "JavaScript candidate rejected:",
-        "dereferences missing HTML id",
-    ))
+    return any(
+        marker in issue
+        for marker in (
+            'requires type="module"',
+            "unresolved relative JS import",
+            "is not exported by",
+            "before its provider script loads",
+            "before element is parsed in HTML",
+            "has an empty placeholder body",
+            "invalid DOM event name",
+            "empty inline event listener",
+            "invokes handler",
+            "unresolved event listener handler",
+            "has no wired event listener",
+            "cannot access ES module-scoped function",
+            "JavaScript candidate rejected:",
+            "missing frontend asset",
+            "invalid native Document access",
+            "requires absent DOM target",
+            "dereferences missing HTML id",
+            "missing explicitly required DOM id",
+            "empty interface shell with unavailable controls",
+            "empty interface shell with unrendered root container",
+            "empty shell and no renderer",
+            "resolves to a literal color",
+            "resolves to a length value",
+            "CSS syntax error",
+            "delimiter-split key collision",
+        )
+    )
+
+
+def _var_has_unguarded_deref(masked_js: str, start_idx: int, var_name: str) -> bool:
+    """Return True if a bound DOM lookup variable is dereferenced without a null guard."""
+    rest = masked_js[start_idx:]
+    redecl = re.search(rf"\b(?:const|let|var)\s+{re.escape(var_name)}\b", rest)
+    scope = rest[: redecl.start()] if redecl else rest
+    for use in re.finditer(rf"(?<![\w$.]){re.escape(var_name)}\s*\.(?!\?)\s*[A-Za-z_$]", scope):
+        pos = use.start()
+        line_start = scope.rfind("\n", 0, pos) + 1
+        same_line_before = scope[line_start:pos]
+        if re.search(
+            rf"(?:if|while)\s*\([^)]*\b{re.escape(var_name)}\b|"
+            rf"\b{re.escape(var_name)}\s*(?:&&|\?|\|\||!=|===?)|"
+            rf"typeof\s+{re.escape(var_name)}\b",
+            same_line_before,
+        ):
+            continue
+        window = scope[max(0, pos - 220) : pos]
+        if re.search(
+            rf"if\s*\(\s*!?\s*{re.escape(var_name)}\b[^)]*\)\s*(?:\{{[^}}]*\breturn\b|return\b|\{{)",
+            window,
+            re.S,
+        ):
+            continue
+        return True
+    return False
+
+
+def _has_js_ui_renderer(all_js_text: str, known_ids: set[str], page: AssetParser) -> bool:
+    """Return True when JS genuinely populates or mounts UI controls into the document."""
+    no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", all_js_text, flags=re.S)
+    # Strip pure clearing clears like el.innerHTML = '' / "" / ``
+    non_clear = re.sub(r"""\.innerHTML\s*=\s*(?:''|""|``)\s*;?""", "", no_comments)
+    if re.search(
+        r"\b(?:createRoot|hydrateRoot|customElements|attachShadow|DOMParser|importNode)\b",
+        non_clear,
+    ):
+        return True
+    if re.search(r"\.(?:innerHTML|outerHTML|insertAdjacentHTML)\b", non_clear):
+        return True
+    # Check createElement calls for real UI tags not immediately removed (e.g. copy helper).
+    for ce in re.finditer(
+        r"""\bconst\s+([\w$]+)\s*=\s*(?:[\w$.]+\.)?createElement\s*\(\s*['"]([A-Za-z][\w-]*)['"]\s*\)""",
+        no_comments,
+    ):
+        var_name, tag = ce.group(1), ce.group(2).lower()
+        if tag in {"option", "script", "link", "meta"}:
+            continue
+        if re.search(rf"\bremoveChild\s*\(\s*{re.escape(var_name)}\s*\)", no_comments):
+            continue
+        if re.search(
+            rf"\b(?:append|appendChild|prepend|replaceChildren)\s*\(\s*{re.escape(var_name)}\b",
+            no_comments,
+        ):
+            return True
+    # Check framework or component module imports when HTML defines an explicit mount container
+    return bool(
+        page.container_ids
+        and re.search(r"""\bimport\s+[^;]*\bfrom\s+['"][^./][^'"]*['"]""", no_comments)
+    )
 
 
 def integration_issues(
@@ -296,6 +482,7 @@ def integration_issues(
     *,
     entry_point: str | None = None,
     technology_stack: list[str] | None = None,
+    objective: str = "",
 ) -> list[str]:
     """Detect disconnected modules, incompatible JS/Py interfaces, and placeholder code."""
     issues = list(dependency_issues(root))
@@ -380,6 +567,23 @@ def integration_issues(
                 else:
                     loaded_module_scripts.append((asset, js_text))
 
+        for asset, is_module, has_defer, has_async, script_pos in parser.script_tags_meta:
+            target = safe_path(
+                root, str((root if asset.startswith("/") else hfile.parent) / asset.lstrip("/"))
+            )
+            if target.is_file() and target.suffix.lower() in _JS_EXTS:
+                js_text = target.read_text(encoding="utf-8-sig", errors="replace")
+                if not is_module and not has_defer and not has_async:
+                    for dom_id in js_top_level_dom_lookup_ids(js_text):
+                        elem_pos = parser.id_positions.get(dom_id)
+                        if elem_pos is not None and script_pos < elem_pos:
+                            issues.append(
+                                f"{hrel}: blocking <script src='{asset}'> runs top-level DOM "
+                                f"lookup for #{dom_id} before element is parsed in HTML "
+                                '(place <script> after body elements, add defer/type="module", '
+                                "or wrap in DOMContentLoaded)"
+                            )
+
         if not parser.unknown_script_environment:
             issues.extend(_classic_script_findings(hrel, classic_sources, parser.html_attributes))
 
@@ -442,28 +646,211 @@ def integration_issues(
         )
         js_created_ids.update(re.findall(r"""\bid\s*=\s*['"]([A-Za-z_][\w:-]*)['"]""", all_js_text))
         known_ids = all_html_ids | js_created_ids
+        page = AssetParser()
+        if len(html_files) == 1:
+            page.feed(html_files[0].read_text(encoding="utf-8-sig", errors="replace"))
+        # External renderers, generated IDs and injected markup keep the DOM contract open.
+        # Empty clears (.innerHTML = '') and static local ES imports do not generate HTML IDs.
+        render_source = re.sub(r"""\.innerHTML\s*=\s*(?:''|""|``)\s*;?""", "", all_js_text)
+        dynamic = re.search(
+            r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|createRoot|hydrateRoot|customElements|"
+            r"DOMParser|createDocumentFragment|documentFragment|importNode|attachShadow)\b|"
+            r"\.id\s*=\s*(?!\s*['\"])\S|\.setAttribute\s*\(\s*['\"]id['\"]",
+            render_source,
+        )
+        closed_page = len(html_files) == 1 and not page.unknown_script_environment and not dynamic
+        empty_container_shell = (
+            len(html_files) == 1
+            and not page.unknown_script_environment
+            and bool(page.body_tags)
+            and not page.body_text
+            and not page.has_interactive_or_content
+        )
+        hrel_entry = html_files[0].relative_to(root).as_posix()
+        js_code_stripped = _strip_js_literals_and_comments(all_js_text).strip(" ;\r\n\t")
+        if (
+            closed_page
+            and empty_container_shell
+            and re.search(r"\b(?:interactive|button|input field|form control)\b", objective, re.I)
+            and not js_code_stripped
+        ):
+            issues.append(
+                f"{hrel_entry}: required interactive interface has an empty shell and no renderer"
+            )
+        elif (
+            empty_container_shell
+            and bool(js_code_stripped)
+            and not _has_js_ui_renderer(all_js_text, known_ids, page)
+            and (
+                bool(re.search(r"\bcreateElement\b|\.value\b|\.innerHTML\s*=", all_js_text))
+                or bool(
+                    re.search(
+                        r"\b(?:interactive|converter|calculator|board|tracker|manager|form|"
+                        r"button|input|select|control|editor|dashboard|widget|interface)\b",
+                        objective,
+                        re.I,
+                    )
+                )
+            )
+        ):
+            issues.append(
+                f"{hrel_entry}: empty interface shell with unrendered root container "
+                "(no HTML or JS UI controls)"
+            )
+        if closed_page:
+            for match in re.finditer(
+                r"""\b(?:must (?:include|provide|have)|requires?)\s+(?:an?\s+)?"""
+                r"""(?:button|input|select|form|element)\s+with\s+(?:the\s+)?id\s+"""
+                r"""[\x60'"]([\w:-]+)[\x60'"]""",
+                objective,
+                re.I,
+            ):
+                if match[1] not in known_ids:
+                    issues.append(
+                        f"{hrel_entry}: missing explicitly required DOM id #{match[1]}"
+                    )
+        missing_controls = set()
         for jfile in js_files:
             jrel = jfile.relative_to(root).as_posix()
             jtxt = jfile.read_text(encoding="utf-8-sig", errors="replace")
+            masked_js = _strip_js_literals_and_comments(jtxt)
+            native_document = not re.search(
+                r"\b(?:let|var|const|class|function|import)\s+document\b|"
+                r"\([^()]*\bdocument\b[^()]*\)\s*(?:=>|\{)|"
+                r"\bdocument\s*=>|\bdocument\.document\s*=",
+                masked_js,
+            )
+            if native_document and re.search(
+                r"(?<![\w$.])document\s*\.\s*document\s*\.\s*(?:document\s*\.\s*)*"
+                r"(?:getElementById|querySelector|querySelectorAll|createElement|"
+                r"createTextNode|getElementsBy\w+|body|head|documentElement)\b",
+                masked_js,
+            ):
+                issues.append(f"{jrel}: invalid native Document access through document.document")
             checked_refs: set[tuple[str, str]] = set()
             for pat, kind in (
                 (
-                    r"""document\.getElementById\s*\(\s*['"]([A-Za-z_][\w:-]*)['"]\s*\)""",
+                    r"""(?<![\w$.])(?:document\s*\.\s*)+getElementById\s*\(\s*['"]([A-Za-z_][\w:-]*)['"]\s*\)""",
                     "getElementById",
                 ),
                 (
-                    r"""document\.querySelector\s*\(\s*['"]#([A-Za-z_][\w:-]*)['"]\s*\)""",
+                    r"""(?<![\w$.])(?:document\s*\.\s*)+querySelector\s*\(\s*['"]#([A-Za-z_][\w:-]*)['"]\s*\)""",
                     "querySelector",
                 ),
             ):
                 for m in re.finditer(pat, jtxt):
+                    if not masked_js[m.start() :].lstrip().startswith("document"):
+                        continue
                     dom_id = m.group(1)
+                    assignment = re.search(
+                        r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*$", masked_js[: m.start()]
+                    )
+                    direct_deref = bool(
+                        re.match(r"\s*\.", jtxt[m.end() :])
+                        and not re.match(r"\s*\?\.", jtxt[m.end() :])
+                    )
+                    var_deref = bool(
+                        assignment and _var_has_unguarded_deref(masked_js, m.end(), assignment[1])
+                    )
+                    unguarded_deref = direct_deref or var_deref
+                    if (
+                        native_document
+                        and closed_page
+                        and jfile in html_scripts
+                        and dom_id not in known_ids
+                        and unguarded_deref
+                    ):
+                        missing_controls.add(dom_id)
+                        issues.append(
+                            f"{jrel}: {kind} requires absent DOM target #{dom_id} "
+                            f"in {hrel_entry}"
+                        )
                     if dom_id not in known_ids and (kind, dom_id) not in checked_refs:
                         checked_refs.add((kind, dom_id))
                         arg = dom_id if kind == "getElementById" else f"#{dom_id}"
                         issues.append(f"{jrel}: {kind}('{arg}') references missing HTML id")
-                        if re.match(r"\s*\.", jtxt[m.end():]) and not re.match(r"\s*\?\.", jtxt[m.end():]):
+                        if unguarded_deref:
                             issues.append(f"{jrel}: {kind}('{arg}') dereferences missing HTML id")
+
+        if (
+            missing_controls
+            and page.body_tags
+            and not page.body_text
+            and all(tag in _CONTAINER_TAGS for tag in page.body_tags)
+        ):
+            issues.append(
+                f"{hrel_entry}: empty interface shell with "
+                f"unavailable controls: {', '.join(sorted(missing_controls))}"
+            )
+
+        # Verify explicit HTML button controls have a listener, inline handler, or delegation
+        if closed_page and page.buttons:
+            no_comments_js = re.sub(r"//[^\n]*|/\*.*?\*/", "", all_js_text, flags=re.S)
+            uses_delegation_or_broad_query = bool(
+                re.search(
+                    r"\.(?:closest|matches)\s*\(|"
+                    r"\bdocument\s*\.\s*(?:addEventListener|querySelectorAll|"
+                    r"getElementsByTagName|getElementsByClassName)\b|"
+                    r"\bbutton\b[^;\n]*\.\s*addEventListener\b",
+                    no_comments_js,
+                )
+                or re.search(
+                    r"""querySelectorAll\s*\(\s*['"][^'"]*button""",
+                    no_comments_js,
+                    re.I,
+                )
+            )
+            if not uses_delegation_or_broad_query:
+                has_any_listener = bool(
+                    re.search(r"\.addEventListener\s*\(|\.\s*on[a-z]+\s*=", no_comments_js)
+                )
+                for btn_id, btn_type, parent_form, has_inline in page.buttons:
+                    if has_inline or not btn_id:
+                        continue
+                    if btn_type == "submit" and parent_form and re.search(
+                        rf"""['"]#?{re.escape(parent_form)}['"][\s\S]{{0,120}}submit\b""",
+                        no_comments_js,
+                    ):
+                        continue
+                    id_referenced = bool(
+                        re.search(rf"""['"]#?{re.escape(btn_id)}['"]""", no_comments_js)
+                    )
+                    # Check stored button variable or direct call has a listener/helper
+                    bound_to_var = re.search(
+                        rf"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+                        rf"(?:document\s*\.\s*)+(?:getElementById|querySelector)\s*\(\s*"
+                        rf"""['"]#?{re.escape(btn_id)}['"]\s*\)""",
+                        no_comments_js,
+                    )
+                    var_listener = True
+                    if bound_to_var:
+                        vname = re.escape(bound_to_var.group(1))
+                        var_listener = bool(
+                            re.search(
+                                rf"\b{vname}\s*\.\s*(?:addEventListener\s*\(|on[a-z]+\s*=)|"
+                                rf"\(\s*[^)]*\b{vname}\b[^)]*\)",
+                                no_comments_js,
+                            )
+                        )
+                    elif id_referenced:
+                        var_listener = has_any_listener
+                    if not id_referenced or not has_any_listener or not var_listener:
+                        issues.append(
+                            f"{hrel_entry}: interactive control #{btn_id} has no wired event "
+                            "listener or delegation handler"
+                        )
+
+    if html_files and js_files:
+        for coll_issue in js_delimiter_split_key_collisions(all_js_text):
+            owner_js = next(
+                (
+                    j.relative_to(root).as_posix()
+                    for j in js_files
+                    if ".split" in j.read_text(encoding="utf-8-sig", errors="replace")
+                ),
+                js_files[0].relative_to(root).as_posix(),
+            )
+            issues.append(f"{owner_js}: {coll_issue}")
 
     # Check JS/TS imports, exported interfaces, empty/placeholder functions, and TODO comments
     for jfile in js_files:
@@ -478,6 +865,9 @@ def integration_issues(
             js_const_reassignments(text)
             + js_unsafe_innerhtml_interpolations(text)
             + js_unbound_event_handlers(text)
+            + js_event_listener_issues(text)
+            + js_delimiter_split_key_collisions(text)
+            + js_swap_recalculation_warnings(text)
         ):
             issues.append(f"{rel}: {js_issue}")
         if _PLACEHOLDER_COMMENT_RE.search(text):
@@ -490,7 +880,7 @@ def integration_issues(
             r"""\b(?:import\s*(?:(?:(?:[\w$]+\s*,?\s*)?(?:\{(?P<named>[^}]+)\}|\*\s+as\s+[\w$]+)?)\s*from\s*|\(\s*)?|export\s+(?:\*|\{[^}]*\})\s+from\s*)['"](?P<spec>\.[^'"]+)['"]""",
             text,
         ):
-            if not code[m.start():].startswith(("import", "export")):
+            if not code[m.start() :].startswith(("import", "export")):
                 continue
             spec = m.group("spec")
             target = _resolve_js_import(root, jfile, spec)
@@ -573,45 +963,185 @@ def integration_issues(
                         if safe in py_files:
                             referenced_files.add(safe)
 
-    # Check for disconnected code modules when multiple modules exist
-    code_files = js_files + py_files
-    if len(code_files) > 1:
-        entry_candidates = {
-            entry_point,
-            "main.py",
-            "app.py",
-            "app.js",
-            "main.js",
-            "index.js",
-            "js/app.js",
-            "js/main.js",
-            "src/main.py",
-            "src/app.js",
-        }
-        has_explicit_entry = bool(html_files) or any(
-            cfile.relative_to(root).as_posix() in entry_candidates or cfile.name in entry_candidates
-            for cfile in code_files
+    # Check for disconnected code modules within their language/entry graph
+    entry_candidates = {
+        entry_point,
+        "main.py",
+        "app.py",
+        "app.js",
+        "main.js",
+        "index.js",
+        "js/app.js",
+        "js/main.js",
+        "src/main.py",
+        "src/app.js",
+    }
+    if len(js_files) > 1 or (html_files and js_files):
+        has_js_entry = bool(html_files) or any(
+            jfile.relative_to(root).as_posix() in entry_candidates or jfile.name in entry_candidates
+            for jfile in js_files
         )
-        if has_explicit_entry or not referenced_files:
-            for cfile in code_files:
-                rel = cfile.relative_to(root).as_posix()
+        if has_js_entry or not referenced_files:
+            for jfile in js_files:
+                rel = jfile.relative_to(root).as_posix()
+                if rel in entry_candidates or jfile.name in entry_candidates:
+                    continue
+                if jfile not in referenced_files:
+                    issues.append(
+                        f"{rel}: module is disconnected (not imported or loaded by entry point)"
+                    )
+    if len(py_files) > 1:
+        has_py_entry = any(
+            pfile.relative_to(root).as_posix() in entry_candidates or pfile.name in entry_candidates
+            for pfile in py_files
+        )
+        if has_py_entry or not referenced_files:
+            for pfile in py_files:
+                rel = pfile.relative_to(root).as_posix()
                 if (
                     rel in entry_candidates
-                    or cfile.name in entry_candidates
-                    or cfile in standalone
-                    or cfile.name in {"__init__.py", "__main__.py"}
+                    or pfile.name in entry_candidates
+                    or pfile in standalone
+                    or pfile.name in {"__init__.py", "__main__.py"}
                 ):
                     continue
-                if cfile not in referenced_files:
+                if pfile not in referenced_files:
                     issues.append(
                         f"{rel}: module is disconnected (not imported or loaded by entry point)"
                     )
 
+    issues.extend(_css_font_size_issues(root, css_files, html_files, js_files))
     for cfile in files:
         if cfile.suffix.lower() == ".css":
             issues.extend(_css_syntax_issues(root, cfile))
 
+    if py_files:
+        py_texts = {
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace")
+            for p in py_files
+            if p.stat().st_size <= 200_000
+        }
+        json_texts = {
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace")
+            for p in files
+            if p.suffix.lower() == ".json" and p.stat().st_size <= 200_000
+        }
+        json_errors, _ = json_persistence_issues(
+            py_texts, inspect_workspace_json_schemas(json_texts)
+        )
+        issues.extend(json_errors)
+
     return sorted(set(issues))
+
+
+def json_persistence_warnings(root) -> list[str]:
+    """Return non-blocking warnings for uncertain JSON persistence patterns."""
+    files = [p for p in entries(root) if p.is_file() and p.stat().st_size <= 200_000]
+    py_texts = {
+        p.relative_to(root).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace")
+        for p in files
+        if p.suffix == ".py"
+        and not (
+            p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
+        )
+    }
+    if not py_texts:
+        return []
+    json_texts = {
+        p.relative_to(root).as_posix(): p.read_text(encoding="utf-8-sig", errors="replace")
+        for p in files
+        if p.suffix.lower() == ".json"
+    }
+    _, warnings = json_persistence_issues(py_texts, inspect_workspace_json_schemas(json_texts))
+    return warnings
+
+
+_COLOR_LITERAL_RE = re.compile(
+    r"^(?:#(?:[\da-fA-F]{3,4}|[\da-fA-F]{6}|[\da-fA-F]{8})|"
+    r"(?:rgb|rgba|hsl|hsla)\([^)]+\))$",
+    re.I,
+)
+_LENGTH_LITERAL_RE = re.compile(
+    r"^-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|pt|cm|mm|ch|ex)$", re.I
+)
+_CSS_LENGTH_PROPS = frozenset(
+    {
+        "font-size",
+        "width",
+        "min-width",
+        "max-width",
+        "height",
+        "min-height",
+        "max-height",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "gap",
+        "row-gap",
+        "column-gap",
+        "border-radius",
+        "line-height",
+    }
+)
+_CSS_COLOR_PROPS = frozenset({"color", "background-color", "border-color"})
+
+
+def _css_font_size_issues(root, styles, pages, scripts):
+    """Check resolvable CSS variable dimension/color property type mismatches."""
+
+    def source(path):
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+
+    if not styles or any(
+        re.search(r"<style\b|\sstyle\s*=|<link[^>]+(?:https?:)?//", source(p), re.I) for p in pages
+    ):
+        return []
+    if any(
+        re.search(r"\b(?:setProperty|cssText|insertRule|adoptedStyleSheets)\b", source(p))
+        for p in scripts
+    ):
+        return []
+    sheets = {p: re.sub(r"/\*.*?\*/", "", source(p), flags=re.S) for p in styles}
+    combined = "\n".join(sheets.values())
+    if "@import" in combined:
+        return []
+    values = {}
+    for name, value in re.findall(r"(?:^|[;{])\s*(--[\w-]+)\s*:\s*([^;}]+)", combined):
+        values.setdefault(name, set()).add(value.strip())
+    issues = []
+    for path, sheet in sheets.items():
+        rel = path.relative_to(root)
+        for prop, name in re.findall(
+            r"(?:^|[;{])\s*([a-z-]+)\s*:\s*var\(\s*(--[\w-]+)\s*\)\s*(?=[;}])", sheet
+        ):
+            prop_low = prop.lower()
+            resolved = values.get(name)
+            if not resolved:
+                continue
+            if prop_low in _CSS_LENGTH_PROPS and all(
+                _COLOR_LITERAL_RE.fullmatch(v) for v in resolved
+            ):
+                if prop_low == "font-size":
+                    issues.append(f"{rel}: font-size resolves to a literal color through {name}")
+                else:
+                    issues.append(
+                        f"{rel}: CSS property '{prop_low}' resolves to a literal color "
+                        f"through {name}"
+                    )
+            elif prop_low in _CSS_COLOR_PROPS and all(
+                _LENGTH_LITERAL_RE.fullmatch(v) for v in resolved
+            ):
+                issues.append(
+                    f"{rel}: CSS property '{prop_low}' resolves to a length value through {name}"
+                )
+    return issues
 
 
 def _css_syntax_issues(root, css_file) -> list[str]:

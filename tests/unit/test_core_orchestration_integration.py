@@ -332,3 +332,60 @@ def test_token_repeat_error_classified_and_recovered_with_fresh_context(tmp_path
     assert any(
         d.get("prompt_tokens") == 15 and d.get("completion_tokens") == 15 for d in diagnostics
     )
+
+
+
+def test_fresh_creation_with_repair_language_and_approved_plan(tmp_path):
+    cfg = YokConfig()
+    providers = ProviderRegistry()
+    client = _ScriptedProvider([
+        _call("write_file", path="guide.txt", content="Instructions for diagnosing errors."),
+        ChatMessage(role=Role.ASSISTANT, content="Created guide.txt."),
+    ])
+    providers.register(client, "ollama")
+    objective = "Please create a guide to debug failures."
+    result = run_multi_model(
+        objective + "\nApproved plan notes: Repair only obsolete.py after the traceback.",
+        tmp_path, cfg, ModelRouter(providers, cfg), Mock(return_value=True),
+        original_objective=objective, approved_files=("guide.txt",), quick=True, max_steps=5,
+    )
+    assert (tmp_path / "guide.txt").read_text() == "Instructions for diagnosing errors."
+    assert result.routes[0]["role"] == "developer"
+    assert not (tmp_path / "obsolete.py").exists()
+
+
+def test_rejected_creation_stops_before_reading_absent_artifact(tmp_path):
+    from yok_ai.tools.mvp import create_mvp_registry
+
+    registry = create_mvp_registry(Mock(return_value=False), None)
+    registry.enforce_existing_only = True
+    registry.authorized_artifacts = {"existing.txt"}
+    client = _StubClient([
+        ChatResponse(message=_call("write_file", path="outside.txt", content="bad")),
+        ChatResponse(message=_call("read_file", path="outside.txt")),
+    ])
+    result = ReActAgent(
+        client, registry, tmp_path, max_steps=4, enable_planning=False, checkpoint_enabled=False,
+    ).run("Repair only existing.txt")
+    assert result.final_state == AgentState.BLOCKED
+    assert result.evidence.authorization_blocked
+    assert not (tmp_path / "outside.txt").exists()
+    assert not any(r.tool_name == "read_file" for r in result.tool_history)
+
+
+
+def test_invalid_dom_cannot_be_promoted_to_generated_with_warnings(tmp_path):
+    cfg = YokConfig()
+    providers = ProviderRegistry()
+    providers.register(_ScriptedProvider([
+        _call("write_file", path="ui.js",
+              content="document.document.getElementById('notice').textContent = 'Ready';"),
+        ChatMessage(role=Role.ASSISTANT, content="The script is complete."),
+    ]), "ollama")
+    (tmp_path / "index.html").write_text('<p id="notice"></p><script src="ui.js"></script>')
+    outcome = run_multi_model(
+        "Create ui.js to display Ready in the notice element.", tmp_path, cfg,
+        ModelRouter(providers, cfg), Mock(return_value=True), quick=True, max_steps=4,
+    )
+    assert outcome.execution.evidence.verification_status == "VERIFICATION_INCOMPLETE"
+    assert "invalid native Document access" in outcome.execution.final_message

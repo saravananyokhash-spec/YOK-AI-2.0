@@ -33,6 +33,12 @@ def _commit_source(target, content, encoding, expected):
             )
         sidecar.replace(target)
         owned = False
+        if target.suffix == ".py":
+            pycache_dir = target.parent / "__pycache__"
+            if pycache_dir.is_dir():
+                for pyc in pycache_dir.glob(f"{target.stem}.*.pyc"):
+                    with contextlib.suppress(OSError):
+                        pyc.unlink()
         return ToolResult(success=True, metadata={"committed_hash": digest})
     except OSError as exc:
         return ToolResult(success=False, error=f"Could not commit {target.name!r}: {exc}")
@@ -42,9 +48,15 @@ def _commit_source(target, content, encoding, expected):
                 sidecar.unlink()
 
 
-def _javascript_error(path, source):
+def _javascript_error(path, source, original=None):
     if Path(path).suffix.lower() not in {".js", ".mjs", ".cjs"}:
         return None
+    if original is not None:
+        from yok_ai.agent.static_analysis import js_behavior_regressions
+
+        regressions = js_behavior_regressions(original, source)
+        if regressions:
+            return "JavaScript candidate rejected: " + "; ".join(regressions)
     node = shutil.which("node")
     if not node:
         return "JavaScript syntax verification unsupported: Node parser unavailable"
@@ -376,7 +388,10 @@ class WriteFileTool(BaseTool):
                     error=f"File '{rel_path}' already exists and overwrite is set to false.",
                 )
 
-        syntax_error = _javascript_error(rel_path, content)
+        original_js = None
+        if target.is_file() and target.suffix.lower() in {".js", ".mjs", ".cjs"}:
+            original_js = target.read_text(encoding="utf-8-sig", errors="replace")
+        syntax_error = _javascript_error(rel_path, content, original_js)
         if syntax_error:
             return ToolResult(success=False, error=syntax_error)
         try:
@@ -547,7 +562,7 @@ class EditFileTool(BaseTool):
         if not is_valid:
             return ToolResult(success=False, error=val_err, metadata=val_meta)
 
-        syntax_error = _javascript_error(rel_path, new_content)
+        syntax_error = _javascript_error(rel_path, new_content, content)
         if syntax_error:
             return ToolResult(success=False, error=syntax_error)
         try:

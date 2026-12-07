@@ -712,6 +712,461 @@ def python_source_inconsistencies(source: str, tree: ast.Module) -> list[str]:
     return sorted(set(issues))
 
 
+_IGNORED_JSON_NAMES = {
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "composer.json",
+    "checkpoint.json",
+}
+
+
+def inspect_workspace_json_schemas(
+    json_texts: dict[str, str],
+) -> dict[str, dict[str, object]]:
+    """Inspect existing JSON data files and summarize top-level and record schemas."""
+    import json
+
+    schemas: dict[str, dict[str, object]] = {}
+    for rel, raw in sorted(json_texts.items()):
+        norm = rel.replace("\\", "/").lstrip("./")
+        name = norm.rsplit("/", 1)[-1].lower()
+        if (
+            not norm.lower().endswith(".json")
+            or name in _IGNORED_JSON_NAMES
+            or "/.yok_ai/" in f"/{norm}"
+        ):
+            continue
+        stripped = (raw or "").strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            dict_items = [item for item in parsed if isinstance(item, dict)]
+            if parsed and len(dict_items) == len(parsed):
+                common_keys = set.intersection(*(set(item.keys()) for item in dict_items))
+                all_keys = set.union(*(set(item.keys()) for item in dict_items))
+            else:
+                common_keys = None
+                all_keys = set()
+            schemas[norm] = {
+                "top_type": "list",
+                "non_empty": bool(parsed),
+                "record_keys": common_keys,
+                "any_record_keys": all_keys,
+                "dict_keys": None,
+            }
+        elif isinstance(parsed, dict):
+            schemas[norm] = {
+                "top_type": "dict",
+                "non_empty": bool(parsed),
+                "record_keys": None,
+                "any_record_keys": set(),
+                "dict_keys": set(parsed.keys()),
+            }
+    return schemas
+
+
+def _infer_fn_json_profile(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    json_schemas: dict[str, dict[str, object]],
+    const_json_refs: dict[str, str],
+) -> dict[str, object]:
+    """Infer unambiguous JSON collection return type and referenced files for a function."""
+    returned_types: set[str] = set()
+    ref_files: set[str] = set()
+    has_isinstance = any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "isinstance"
+        for n in ast.walk(fn_node)
+    )
+    uses_json_api = False
+    for node in ast.walk(fn_node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr in {"load", "loads", "dump", "dumps"}
+        ):
+            uses_json_api = True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value.replace("\\", "/").lstrip("./")
+            for jrel in json_schemas:
+                if val == jrel or val.rsplit("/", 1)[-1] == jrel.rsplit("/", 1)[-1]:
+                    ref_files.add(jrel)
+        if isinstance(node, ast.Name) and node.id in const_json_refs:
+            ref_files.add(const_json_refs[node.id])
+    for node in ast.walk(fn_node):
+        if not isinstance(node, ast.Return):
+            continue
+        val = node.value
+        if isinstance(val, (ast.List, ast.ListComp)):
+            returned_types.add("list")
+        elif isinstance(val, (ast.Dict, ast.DictComp)):
+            returned_types.add("dict")
+    file_types = {str(json_schemas[r]["top_type"]) for r in ref_files if r in json_schemas}
+    inferred_type: str | None = None
+    if len(returned_types) == 1 and not has_isinstance:
+        inferred_type = next(iter(returned_types))
+    elif len(file_types) == 1 and uses_json_api and not has_isinstance and not returned_types:
+        inferred_type = next(iter(file_types))
+    return {
+        "inferred_type": inferred_type,
+        "returned_types": returned_types,
+        "ref_files": ref_files,
+        "uses_json_api": uses_json_api,
+        "has_isinstance": has_isinstance,
+    }
+
+
+def _collect_literal_written_record_keys(trees: dict[str, ast.Module]) -> tuple[set[str], bool]:
+    """Collect record keys constructed in Python dict literals; note if dynamic unpacking exists."""
+    written_keys: set[str] = set()
+    has_dynamic_dict = False
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                if any(k is None for k in node.keys):
+                    has_dynamic_dict = True
+                for k in node.keys:
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                        written_keys.add(k.value)
+                    elif k is not None:
+                        has_dynamic_dict = True
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)
+            ):
+                written_keys.add(node.slice.value)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setdefault"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                written_keys.add(node.args[0].value)
+    return written_keys, has_dynamic_dict
+
+
+def _has_in_guard(fn_node: ast.AST, var_name: str, key: str) -> bool:
+    """Return True if fn_node checks `'key' in var_name` or catches KeyError."""
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.ExceptHandler) and (
+            node.type is None
+            or (
+                isinstance(node.type, ast.Name)
+                and node.type.id in {"KeyError", "Exception"}
+            )
+        ):
+            return True
+        if (
+            isinstance(node, ast.Compare)
+            and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+            and isinstance(node.left, ast.Constant)
+            and node.left.value == key
+            and any(isinstance(c, ast.Name) and c.id == var_name for c in node.comparators)
+        ):
+            return True
+    return False
+
+
+def json_persistence_issues(
+    py_sources: dict[str, str],
+    json_schemas: dict[str, dict[str, object]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Detect definite JSON storage schema mismatches and uncertain persistence warnings."""
+    schemas = json_schemas or {}
+    trees: dict[str, ast.Module] = {}
+    const_json_by_mod: dict[str, dict[str, str]] = {}
+    for rel, text in sorted(py_sources.items()):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        trees[rel] = tree
+        mod_consts: dict[str, str] = {}
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                for sub in ast.walk(stmt.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        val = sub.value.replace("\\", "/").lstrip("./")
+                        for jrel in schemas:
+                            if val == jrel or val.rsplit("/", 1)[-1] == jrel.rsplit("/", 1)[-1]:
+                                mod_consts[stmt.targets[0].id] = jrel
+        const_json_by_mod[rel] = mod_consts
+
+    fn_profiles: dict[tuple[str, str], dict[str, object]] = {}
+    export_type_by_name: dict[str, str] = {}
+    ambiguous_fn_names: set[str] = set()
+    for rel, tree in trees.items():
+        mod_consts = const_json_by_mod.get(rel, {})
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prof = _infer_fn_json_profile(node, schemas, mod_consts)
+                fn_profiles[(rel, node.name)] = prof
+                inf = prof["inferred_type"]
+                if isinstance(inf, str):
+                    if node.name in export_type_by_name and export_type_by_name[node.name] != inf:
+                        ambiguous_fn_names.add(node.name)
+                    else:
+                        export_type_by_name[node.name] = inf
+
+    written_keys, has_dynamic_dict = _collect_literal_written_record_keys(trees)
+    existing_any_record_keys: set[str] = set()
+    has_non_empty_list_records = False
+    for sch in schemas.values():
+        if sch.get("top_type") == "list" and sch.get("any_record_keys"):
+            has_non_empty_list_records = True
+            existing_any_record_keys.update(sch["any_record_keys"])  # type: ignore[arg-type]
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    for rel, tree in trees.items():
+        mod_consts = const_json_by_mod.get(rel, {})
+        local_fn_types = {
+            name: str(prof["inferred_type"])
+            for (r, name), prof in fn_profiles.items()
+            if r == rel and isinstance(prof["inferred_type"], str)
+        }
+        all_fn_types = dict(export_type_by_name)
+        for name in ambiguous_fn_names:
+            all_fn_types.pop(name, None)
+        all_fn_types.update(local_fn_types)
+
+        # Infer module-level JSON schema context when a single schema dominates
+        mod_ref_files = set(mod_consts.values())
+        for (_, _), prof in ((k, v) for k, v in fn_profiles.items() if k[0] == rel):
+            mod_ref_files.update(prof["ref_files"])  # type: ignore[arg-type]
+        mod_file_types = {str(schemas[r]["top_type"]) for r in mod_ref_files if r in schemas}
+        default_disk_type = next(iter(mod_file_types)) if len(mod_file_types) == 1 else None
+        if not mod_ref_files and len(schemas) == 1:
+            only_sch = next(iter(schemas.values()))
+            if only_sch.get("top_type") in {"list", "dict"}:
+                default_disk_type = str(only_sch["top_type"])
+
+        for fn in tree.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            prof = fn_profiles.get((rel, fn.name), {})
+            fn_refs = prof.get("ref_files", set())
+            fn_file_types = {str(schemas[r]["top_type"]) for r in fn_refs if r in schemas}
+            disk_type = next(iter(fn_file_types)) if len(fn_file_types) == 1 else default_disk_type
+
+            # 1. Existing JSON schema vs function fallback return type or literal dump
+            if disk_type and not prof.get("has_isinstance"):
+                ret_types: set[str] = prof.get("returned_types", set())  # type: ignore[assignment]
+                if disk_type == "list" and "dict" in ret_types and "list" not in ret_types:
+                    errors.append(
+                        f"{rel}: JSON storage schema mismatch: {fn.name} returns dict "
+                        "while existing JSON storage is a list."
+                    )
+                elif disk_type == "dict" and "list" in ret_types and "dict" not in ret_types:
+                    errors.append(
+                        f"{rel}: JSON storage schema mismatch: {fn.name} returns list "
+                        "while existing JSON storage is a dict."
+                    )
+                for node in ast.walk(fn):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "json"
+                        and node.func.attr in {"dump", "dumps"}
+                        and node.args
+                    ):
+                        arg0 = node.args[0]
+                        if disk_type == "list" and isinstance(arg0, ast.Dict):
+                            errors.append(
+                                f"{rel}: JSON storage schema mismatch: {fn.name} dumps a dict "
+                                "to list-based JSON storage."
+                            )
+                        elif disk_type == "dict" and isinstance(arg0, ast.List):
+                            errors.append(
+                                f"{rel}: JSON storage schema mismatch: {fn.name} dumps a list "
+                                "to dict-based JSON storage."
+                            )
+
+            # Warn if an error handler overwrites persistent JSON on decode/parse errors
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Try):
+                    continue
+                for handler in node.handlers:
+                    opens_write = any(
+                        isinstance(n, ast.Call)
+                        and isinstance(n.func, ast.Name)
+                        and n.func.id == "open"
+                        and any(
+                            isinstance(a, ast.Constant)
+                            and isinstance(a.value, str)
+                            and "w" in a.value
+                            for a in [*n.args[1:2], *(kw.value for kw in n.keywords)]
+                        )
+                        for n in ast.walk(handler)
+                    )
+                    if opens_write:
+                        warnings.append(
+                            f"{rel}: uncertain JSON schema: {fn.name} exception handler opens "
+                            "storage for writing; verify valid user data is not reset on "
+                            "parse error"
+                        )
+
+            def _call_json_type(
+                call_node: ast.Call,
+                fn_disk_type: str | None = disk_type,
+                fn_types_map: dict[str, str] = all_fn_types,
+                uses_json: bool = bool(prof.get("uses_json_api")),
+            ) -> str | None:
+                if (
+                    isinstance(call_node.func, ast.Attribute)
+                    and isinstance(call_node.func.value, ast.Name)
+                    and call_node.func.value.id == "json"
+                    and call_node.func.attr in {"load", "loads"}
+                ):
+                    return fn_disk_type
+                if isinstance(call_node.func, ast.Name):
+                    callee = call_node.func.id
+                    if callee in fn_types_map:
+                        return fn_types_map[callee]
+                    if fn_disk_type and not uses_json and callee.startswith("load"):
+                        return fn_disk_type
+                elif (
+                    isinstance(call_node.func, ast.Attribute)
+                    and call_node.func.attr in fn_types_map
+                ):
+                    return fn_types_map[call_node.func.attr]
+                return None
+
+            # 2. Track collection variables directly loaded from JSON or typed loaders
+            var_types: dict[str, str] = {}
+            for node in ast.walk(fn):
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, ast.Call)
+                ):
+                    target_var = node.targets[0].id
+                    src_type = _call_json_type(node.value)
+                    if src_type and not (
+                        isinstance(fn, ast.FunctionDef)
+                        and any(
+                            isinstance(c, ast.Call)
+                            and isinstance(c.func, ast.Name)
+                            and c.func.id == "isinstance"
+                            and c.args
+                            and isinstance(c.args[0], ast.Name)
+                            and c.args[0].id == target_var
+                            for c in ast.walk(fn)
+                        )
+                    ):
+                        var_types[target_var] = src_type
+
+            # Identify dict-subscript / method mismatches on loaded vars and inline calls
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Subscript):
+                    vlabel: str | None = None
+                    vtype: str | None = None
+                    if isinstance(node.value, ast.Name):
+                        vlabel = node.value.id
+                        vtype = var_types.get(vlabel)
+                    elif isinstance(node.value, ast.Call):
+                        vtype = _call_json_type(node.value)
+                        vlabel = ast.unparse(node.value)
+                    if (
+                        vtype == "list"
+                        and vlabel is not None
+                        and isinstance(node.slice, ast.Constant)
+                        and isinstance(node.slice.value, str)
+                    ):
+                        errors.append(
+                            f"{rel}: JSON storage schema mismatch: {fn.name} indexes JSON list "
+                            f"{vlabel!r} with string key {node.slice.value!r}."
+                        )
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    vlabel = None
+                    vtype = None
+                    if isinstance(node.func.value, ast.Name):
+                        vlabel = node.func.value.id
+                        vtype = var_types.get(vlabel)
+                    elif isinstance(node.func.value, ast.Call):
+                        vtype = _call_json_type(node.func.value)
+                        vlabel = ast.unparse(node.func.value)
+                    if vtype and vlabel:
+                        attr = node.func.attr
+                        dict_methods = {"get", "keys", "values", "items", "setdefault"}
+                        if vtype == "list" and attr in dict_methods:
+                            errors.append(
+                                f"{rel}: JSON storage schema mismatch: {fn.name} calls dict "
+                                f"method '{vlabel}.{attr}()' on a JSON list."
+                            )
+                        elif vtype == "dict" and attr in {"append", "extend", "insert"}:
+                            errors.append(
+                                f"{rel}: JSON storage schema mismatch: {fn.name} calls list "
+                                f"method '{vlabel}.{attr}()' on a JSON dict."
+                            )
+
+            if not var_types:
+                continue
+
+            # 3. Record field consistency on elements iterated from a JSON list variable
+            if (has_non_empty_list_records or (written_keys and not has_dynamic_dict)):
+                elem_vars: set[str] = set()
+                for node in ast.walk(fn):
+                    if (
+                        isinstance(node, ast.For)
+                        and isinstance(node.iter, ast.Name)
+                        and var_types.get(node.iter.id) == "list"
+                        and isinstance(node.target, ast.Name)
+                    ):
+                        elem_vars.add(node.target.id)
+                    elif (
+                        isinstance(node, ast.Assign)
+                        and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Name)
+                        and isinstance(node.value, ast.Subscript)
+                        and isinstance(node.value.value, ast.Name)
+                        and var_types.get(node.value.value.id) == "list"
+                    ):
+                        elem_vars.add(node.targets[0].id)
+                allowed_keys = set(written_keys) | set(existing_any_record_keys)
+                if elem_vars and allowed_keys:
+                    for node in ast.walk(fn):
+                        if (
+                            isinstance(node, ast.Subscript)
+                            and isinstance(node.ctx, ast.Load)
+                            and isinstance(node.value, ast.Name)
+                            and node.value.id in elem_vars
+                            and isinstance(node.slice, ast.Constant)
+                            and isinstance(node.slice.value, str)
+                        ):
+                            key = node.slice.value
+                            if key not in allowed_keys and not _has_in_guard(
+                                fn, node.value.id, key
+                            ):
+                                errors.append(
+                                    f"{rel}: JSON storage schema mismatch: {fn.name} directly "
+                                    f"subscripts record field {key!r} which is absent from JSON "
+                                    f"records (available keys: {sorted(allowed_keys)[:6]})."
+                                )
+
+    return sorted(set(errors)), sorted(set(warnings))
+
+
 def storage_requirement_conflicts(task: str, source: str) -> list[str]:
     """Identify direct current-directory file opens that contradict explicit portability."""
     if not re.search(
@@ -1110,3 +1565,352 @@ def js_behavior_regressions(original: str, candidate: str) -> list[str]:
     return [f"implemented function {name!r} replaced with an empty body"
             for name, active in js_function_bodies(candidate).items()
             if not active and previous.get(name)]
+
+
+def js_delimiter_split_key_collisions(source: str) -> list[str]:
+    """Detect map keys containing '/' combined with '.split(\"/\")[1]' indexing."""
+    no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
+    slash_keys = re.findall(r"""['"]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)['"]\s*:""", no_comments)
+    if not slash_keys:
+        return []
+    builds_compound = bool(
+        re.search(r"""`[^`]*\$\{[^}]+\}\s*/\s*\$\{[^}]+\}[^`]*`|\+\s*['"]/['"]\s*\+""", no_comments)
+    )
+    splits_index_one = bool(
+        re.search(r"""\.split\s*\(\s*['"]/['"]\s*\)\s*\[\s*1\s*\]""", no_comments)
+    )
+    if builds_compound and splits_index_one:
+        sample = slash_keys[0]
+        return [
+            f"delimiter-split key collision: key {sample!r} contains '/' and is truncated "
+            "by '.split(\"/\")[1]'"
+        ]
+    return []
+
+
+def js_swap_recalculation_warnings(source: str) -> list[str]:
+    """Warn when a swap* handler mutates control values without recalculating output."""
+    cleaned = _strip_js_literals_and_comments(source)
+    listeners = re.findall(
+        r"\.addEventListener\s*\(\s*['\"](?:change|input)['\"]\s*,\s*([A-Za-z_$][\w$]*)",
+        source,
+    )
+    if not listeners:
+        return []
+    issues: list[str] = []
+    for match in re.finditer(r"\bfunction\s+(swap[A-Za-z0-9_$]*)\s*\([^()]*\)\s*\{", cleaned):
+        fn_name = match.group(1)
+        end_idx = _find_matching_brace(cleaned, match.end() - 1)
+        if end_idx <= match.start():
+            continue
+        body = cleaned[match.end():end_idx]
+        value_writes = len(re.findall(r"\.value\s*=", body))
+        if value_writes < 2:
+            continue
+        # Exempt calls that dispatch events or invoke a helper function after swapping.
+        has_dispatch = bool(re.search(r"\bdispatchEvent\s*\(", body))
+        calls_helper = bool(
+            re.search(r"\b([A-Za-z_$][\w$]*)\s*\(", body)
+            and any(
+                call_fn not in {"getElementById", "querySelector", "Number", "String", "parseFloat"}
+                and not body.split(call_fn + "(")[0].rstrip().endswith(".")
+                for call_fn in re.findall(r"(?<!\.)\b([A-Za-z_$][\w$]*)\s*\(", body)
+                if call_fn not in {"if", "for", "while", "switch", "return"}
+            )
+        )
+        if not has_dispatch and not calls_helper:
+            issues.append(
+                f"swap handler '{fn_name}' updates control values without triggering "
+                "recalculation/render"
+            )
+    return issues
+
+
+_INVALID_ON_EVENT_NAMES = frozenset(
+    {
+        "onclick",
+        "ondblclick",
+        "onchange",
+        "oninput",
+        "onsubmit",
+        "onreset",
+        "onkeydown",
+        "onkeyup",
+        "onkeypress",
+        "onmousedown",
+        "onmouseup",
+        "onmousemove",
+        "onmouseenter",
+        "onmouseleave",
+        "onmouseover",
+        "onmouseout",
+        "onfocus",
+        "onblur",
+        "onload",
+        "ondomcontentloaded",
+        "ontouchstart",
+        "ontouchend",
+        "ontouchmove",
+        "onresize",
+        "onscroll",
+        "oncontextmenu",
+    }
+)
+
+
+def _mask_js_preserving_lines(source: str, *, keep_strings: bool = False) -> str:
+    """Mask JS comments (and optionally strings) while preserving newline positions."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            i += 2
+            out.append(" ")
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            seg = source[start:i]
+            if keep_strings:
+                out.append(seg)
+            else:
+                out.append("".join("\n" if c == "\n" else " " for c in seg))
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_args(args_text: str) -> list[str]:
+    """Split comma-separated JS call arguments respecting brackets, quotes, and templates."""
+    parts: list[str] = []
+    buf: list[str] = []
+    paren = bracket = brace = 0
+    i = 0
+    n = len(args_text)
+    while i < n:
+        ch = args_text[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if args_text[i] == "\\":
+                    i += 2
+                    continue
+                if args_text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            buf.append(args_text[start:i])
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "," and paren == 0 and bracket == 0 and brace == 0:
+            parts.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _local_non_factory_functions(source: str) -> set[str]:
+    """Identify local named JS functions whose bodies clearly do not return a callback."""
+    no_comments = _mask_js_preserving_lines(source, keep_strings=False)
+    non_factory: set[str] = set()
+    for m in re.finditer(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*\{", no_comments):
+        name = m.group(1)
+        end_idx = _find_matching_brace(no_comments, m.end() - 1)
+        if end_idx <= m.start():
+            continue
+        body = no_comments[m.end() : end_idx]
+        if not re.search(r"\breturn\b", body) or not re.search(
+            r"\breturn\s+(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|"
+            r"[A-Za-z_$][\w$]*\s*;)",
+            body,
+        ):
+            non_factory.add(name)
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^()]*\)|[\w$]+)\s*=>\s*\{",
+        no_comments,
+    ):
+        name = m.group(1)
+        end_idx = _find_matching_brace(no_comments, m.end() - 1)
+        if end_idx <= m.start():
+            continue
+        body = no_comments[m.end() : end_idx]
+        if not re.search(r"\breturn\b", body):
+            non_factory.add(name)
+    return non_factory
+
+
+def js_event_listener_issues(source: str) -> list[str]:
+    """Detect definite DOM event-listener defects in JavaScript source.
+
+    Detects:
+    - HTML inline-style 'on*' event names in addEventListener (e.g. 'onclick' vs 'click')
+    - Empty inline event listener callbacks (() => {}, function() {})
+    - Immediate invocation of non-factory handler during registration (fn() vs fn)
+    """
+    comment_free = _mask_js_preserving_lines(source, keep_strings=True)
+    masked = _mask_js_preserving_lines(source, keep_strings=False)
+    non_factories = _local_non_factory_functions(source)
+    issues: list[str] = []
+
+    for m in re.finditer(r"\.addEventListener\s*\(", masked):
+        open_idx = m.end() - 1
+        close_idx = _find_matching_paren(comment_free, open_idx)
+        if close_idx <= open_idx:
+            continue
+        line_no = source.count("\n", 0, m.start()) + 1
+        args = _split_top_level_args(comment_free[open_idx + 1 : close_idx])
+        if len(args) < 2:
+            continue
+        raw_ev, handler = args[0].strip(), args[1].strip()
+        ev_match = re.fullmatch(r"(['\"])([A-Za-z_:-]+)\1", raw_ev)
+        ev_name = ev_match.group(2) if ev_match else raw_ev
+        if ev_match and ev_name.lower() in _INVALID_ON_EVENT_NAMES:
+            suggested = (
+                "DOMContentLoaded"
+                if ev_name.lower() == "ondomcontentloaded"
+                else ev_name[2:].lower()
+            )
+            issues.append(
+                f"line {line_no}: invalid DOM event name '{ev_name}' in addEventListener "
+                f"(use '{suggested}' without 'on' prefix)"
+            )
+
+        inline_m = re.fullmatch(
+            r"(?:async\s+)?(?:function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\)|"
+            r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)\s*\{([\s\S]*)\}",
+            handler,
+        )
+        if inline_m:
+            inner = _mask_js_preserving_lines(inline_m.group(1), keep_strings=True).strip(
+                " ;\r\n\t"
+            )
+            if not inner:
+                issues.append(
+                    f"line {line_no}: empty inline event listener callback for '{ev_name}'"
+                )
+            continue
+
+        call_m = re.fullmatch(r"([A-Za-z_$][\w$]*)\s*\(([\s\S]*)\)", handler)
+        if call_m:
+            callee = call_m.group(1)
+            if callee in non_factories:
+                issues.append(
+                    f"line {line_no}: invokes handler '{callee}()' immediately during "
+                    "addEventListener registration instead of passing a callback"
+                )
+
+    for m in re.finditer(
+        r"\.\s*(on(?:click|dblclick|change|input|submit|reset|keydown|keyup))\s*=\s*"
+        r"(?:async\s+)?(?:function\s*\([^)]*\)|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)\s*\{",
+        masked,
+    ):
+        brace_idx = comment_free.find("{", m.start())
+        if brace_idx < 0:
+            continue
+        end_brace = _find_matching_brace(comment_free, brace_idx)
+        if end_brace <= brace_idx:
+            continue
+        inner = _mask_js_preserving_lines(
+            comment_free[brace_idx + 1 : end_brace], keep_strings=True
+        ).strip(" ;\r\n\t")
+        if not inner:
+            line_no = source.count("\n", 0, m.start()) + 1
+            issues.append(
+                f"line {line_no}: empty inline event listener callback for '{m.group(1)}'"
+            )
+
+    return sorted(set(issues))
+
+
+def js_top_level_dom_lookup_ids(source: str) -> list[str]:
+    """Return DOM IDs looked up eagerly at script top level (outside events/functions)."""
+    masked = _mask_js_preserving_lines(source, keep_strings=False)
+    comment_free = _mask_js_preserving_lines(source, keep_strings=True)
+
+    # Identify top-level depth (brace depth 0) statements
+    depth = 0
+    top_spans: list[tuple[int, int]] = []
+    span_start = 0
+    for idx, ch in enumerate(masked):
+        if ch == "{":
+            if depth == 0:
+                top_spans.append((span_start, idx))
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                span_start = idx + 1
+    if depth == 0 and span_start < len(masked):
+        top_spans.append((span_start, len(masked)))
+
+    top_text = "\n".join(comment_free[s:e] for s, e in top_spans)
+    eager_ids: list[str] = []
+    id_pat = re.compile(
+        r"""(?<![\w$.])(?:document\s*\.\s*)+(?:getElementById\s*\(\s*['"]([A-Za-z_][\w:-]*)['"]\s*\)|"""
+        r"""querySelector\s*\(\s*['"]#([A-Za-z_][\w:-]*)['"]\s*\))"""
+    )
+    for m in id_pat.finditer(top_text):
+        dom_id = m.group(1) or m.group(2)
+        if dom_id and dom_id not in eager_ids:
+            eager_ids.append(dom_id)
+
+    # Also detect simple init() helpers called unconditionally at top level
+    if not re.search(r"""['"](?:DOMContentLoaded|load)['"]|\bonload\b""", comment_free):
+        called_top = set(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(\s*\)\s*;?", top_text))
+        for fn_name in called_top:
+            if fn_name in {"alert", "confirm", "prompt", "fetch"}:
+                continue
+            fn_m = re.search(
+                rf"\bfunction\s+{re.escape(fn_name)}\s*\(\s*\)\s*\{{", masked
+            )
+            if fn_m:
+                end_b = _find_matching_brace(comment_free, fn_m.end() - 1)
+                if end_b > fn_m.end():
+                    body = comment_free[fn_m.end() : end_b]
+                    for m in id_pat.finditer(body):
+                        dom_id = m.group(1) or m.group(2)
+                        if dom_id and dom_id not in eager_ids:
+                            eager_ids.append(dom_id)
+    return eager_ids

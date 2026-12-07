@@ -122,7 +122,8 @@ class AgentRunResult:
         """True if task completed with verified deliverables."""
         return (
             self.final_state == AgentState.COMPLETED
-            and self.evidence.verification_status == "VERIFIED"
+            and self.evidence.verification_status
+            in {"VERIFIED", "FILESYSTEM_OPERATIONS_VERIFIED", "ANALYZED"}
         )
 
     @property

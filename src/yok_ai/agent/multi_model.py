@@ -21,9 +21,13 @@ from yok_ai.agent.controller import (
     verify_requirement_coverage,
 )
 from yok_ai.agent.dependency_checks import (
+    _PLACEHOLDER_COMMENT_RE,
+    AssetParser,
     _css_syntax_issues,
     dependency_issues,
     integration_issues,
+    json_persistence_warnings,
+    mandatory_web_issue,
     workspace_interfaces,
 )
 from yok_ai.agent.planner import (
@@ -38,9 +42,15 @@ from yok_ai.agent.preservation import check_requirement_regression
 from yok_ai.agent.results import AgentRunResult, ToolExecutionRecord
 from yok_ai.agent.state import AgentState
 from yok_ai.agent.static_analysis import (
+    inspect_workspace_json_schemas,
     js_const_reassignments,
+    js_delimiter_split_key_collisions,
+    js_event_listener_issues,
+    js_function_bodies,
+    js_swap_recalculation_warnings,
     js_unbound_event_handlers,
     js_unsafe_innerhtml_interpolations,
+    json_persistence_issues,
     python_source_inconsistencies,
     storage_requirement_conflicts,
 )
@@ -102,6 +112,95 @@ def normalize_workspace_rel_path(path_str: str) -> str:
     return norm
 
 
+def _is_nonblocking_advisory(issue: str) -> bool:
+    """Return True only for genuinely uncertain static advisories."""
+    return (
+        "uncertain JSON schema:" in issue
+        or "verify the provider for constructor" in issue
+        or "verify dynamically supplied attributes" in issue
+        or " references missing HTML id" in issue
+    )
+
+
+def _is_blocking_defect(issue: str) -> bool:
+    """Return True for confirmed web, syntax, import, or structural defects."""
+    if _is_nonblocking_advisory(issue):
+        return False
+    return bool(
+        mandatory_web_issue(issue)
+        or "SyntaxError" in issue
+        or "has a placeholder body" in issue
+        or "circular self-import" in issue
+        or "relative import beyond package root" in issue
+        or "JSON storage schema mismatch" in issue
+        or "reassignment of const variable" in issue
+        or "unsafe innerHTML" in issue
+        or "unresolved event listener handler" in issue
+        or "contains placeholder/TODO implementation comment" in issue
+        or "module is disconnected" in issue
+        or "unbound local variable" in issue
+        or "undefined name" in issue
+    )
+
+
+def _normalize_defect_signature(issue: str) -> str:
+    """Collapse concrete identifiers and line numbers to catch superficial renames."""
+    norm = re.sub(r"\bline\s+\d+\b", "line <n>", issue)
+    norm = re.sub(r"#[A-Za-z_][\w:-]*", "#<id>", norm)
+    norm = re.sub(r"--[\w-]+", "--<var>", norm)
+    norm = re.sub(r"'[^'\n]{1,64}'", "'<id>'", norm)
+    norm = re.sub(r":\s*(?:[A-Za-z_][\w:-]*(?:,\s*)?){2,}$", ": <ids>", norm)
+    return norm
+
+
+def _issue_relates_to_targets(issue: str, target_rels: set[str] | list[str]) -> bool:
+    return any(
+        issue.startswith(t + ":") or issue.startswith(t + " ") or f" {t}" in issue
+        for t in target_rels
+    )
+
+
+def _compare_repair_defects(
+    baseline_issues: list[str],
+    candidate_issues: list[str],
+    target_rels: set[str] | list[str],
+) -> list[str]:
+    """Reject candidate repairs that introduce defects or fail to reduce baseline defects."""
+    blocking_errors = [
+        issue
+        for issue in candidate_issues
+        if _is_blocking_defect(issue)
+        and (_issue_relates_to_targets(issue, target_rels) or mandatory_web_issue(issue))
+    ]
+    if blocking_errors:
+        return blocking_errors
+
+    base_actionable = [
+        i
+        for i in baseline_issues
+        if not _is_nonblocking_advisory(i) and _issue_relates_to_targets(i, target_rels)
+    ]
+    cand_actionable = [
+        i
+        for i in candidate_issues
+        if not _is_nonblocking_advisory(i) and _issue_relates_to_targets(i, target_rels)
+    ]
+    if not cand_actionable:
+        return []
+
+    base_sigs = {_normalize_defect_signature(i) for i in base_actionable}
+    cand_sigs = {_normalize_defect_signature(i) for i in cand_actionable}
+    introduced = sorted(cand_sigs - base_sigs)
+    if introduced:
+        return [f"Repair introduced unresolved defect: {cand_actionable[0]}"]
+    if base_sigs and base_sigs.issubset(cand_sigs) and len(cand_actionable) >= len(base_actionable):
+        return [
+            "Candidate repair left original defects unresolved (superficial rename rejected): "
+            + cand_actionable[0]
+        ]
+    return []
+
+
 def _repair_findings(workspace, task, narrow_targets, issues):
     if not narrow_targets or len(narrow_targets) != 1:
         return issues
@@ -121,27 +220,16 @@ def _repair_findings(workspace, task, narrow_targets, issues):
         relevant.extend(
             f"{target}: {issue}" for issue in storage_requirement_conflicts(task, source)
         )
-        list_json_files = []
+        json_texts: dict[str, str] = {}
         for p in entries(workspace):
             if p.is_file() and p.suffix.lower() == ".json" and p.stat().st_size <= 50000:
-                try:
-                    raw = p.read_text(encoding="utf-8-sig", errors="replace").strip()
-                    if raw and isinstance(json.loads(raw), list):
-                        list_json_files.append(p.relative_to(workspace).as_posix())
-                except Exception:
-                    continue
-        if (
-            list_json_files
-            and re.search(
-                r"(?:\[\s*['\"]|\.get\(\s*['\"])(?:notes|items|records|entries)['\"]",
-                source,
-            )
-            and re.search(r"json\.load", source)
-        ):
-            relevant.append(
-                f"{target}: JSON storage schema mismatch: existing data file uses a JSON list, "
-                "not a dictionary wrapper."
-            )
+                json_texts[p.relative_to(workspace).as_posix()] = p.read_text(
+                    encoding="utf-8-sig", errors="replace"
+                )
+        json_errors, _ = json_persistence_issues(
+            {target: source}, inspect_workspace_json_schemas(json_texts)
+        )
+        relevant.extend(json_errors)
     return list(dict.fromkeys(relevant))
 
 
@@ -220,6 +308,120 @@ def _is_unreferenced_initializer(
                 if mod in (full_pkg, pkg_name) or mod.startswith((full_pkg + ".", pkg_name + ".")):
                     return False
     return True
+
+
+def _strip_non_action_clauses(task: str) -> str:
+    """Remove negative/prohibition clauses so verification/safety phrasing does not flip intent."""
+    cleaned = re.sub(
+        r"\b(?:do\s+not|don't|never|without)\s+(?:automatically\s+)?"
+        r"(?:run|execute|launch|start|invoke|modify|edit|change|write|create|delete|"
+        r"mutate|alter|touch|use)[^.;\n]*",
+        " ",
+        task or "",
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"\b(?:no\s+(?:runtime|console)\s+errors?|without\s+errors?|"
+        r"error\s+(?:handling|messages?|states?)|validation\s+errors?|"
+        r"fail(?:s|ed|ing)?[- ]safe|gracefully\s+fail\w*)\b",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    return cleaned
+
+
+def is_pure_analysis_task(task: str) -> bool:
+    """Return True only when task asks for read-only analysis with no edits or builds."""
+    raw = (task or "").strip()
+    if not raw:
+        return False
+    if not re.match(
+        r"^\s*(?:please\s+)?(?:analy[sz]e|explain|review|summarize|inspect|plan)\b",
+        raw,
+        re.I,
+    ):
+        return False
+    affirmative = _strip_non_action_clauses(raw)
+    # Strip the leading analysis verb before checking whether subsequent clauses request changes.
+    remainder = re.sub(
+        r"^\s*(?:please\s+)?(?:analy[sz]e|explain|review|summarize|inspect|plan)\b",
+        "",
+        affirmative,
+        count=1,
+        flags=re.I,
+    )
+    if re.search(
+        r"\b(?:create|build|generate|develop|implement|make|write|add|fix|repair|debug|"
+        r"enhance|improve|upgrade|modernize|refactor|update|modify|edit|delete|remove|"
+        r"move|rename)\b",
+        remainder,
+        re.I,
+    ):
+        return False
+    return not (
+        extract_task_requirements(affirmative).get("files")
+        and re.search(
+            r"\b(?:index\.html|styles?\.css|script\.js|app\.py|main\.py|\w+\.(?:html|css|js|py))\b",
+            remainder,
+            re.I,
+        )
+        and re.search(
+            r"\b(?:and\s+(?:build|create|implement|fix|write)|approved\s+plan)\b",
+            raw,
+            re.I,
+        )
+    )
+
+
+def is_greenfield_generation_task(
+    task: str,
+    original_files: set[str] | dict[str, str],
+    explicit_new_files: set[str] | None = None,
+) -> bool:
+    """Return True when task creates new apps/files rather than repairing existing ones."""
+    affirmative = _strip_non_action_clauses(task)
+    if re.search(
+        r"\b(?:repair|debug|diagnos\w*|traceback|stack\s*trace)\b",
+        affirmative,
+        re.I,
+    ):
+        return False
+    existing_sources = {
+        normalize_workspace_rel_path(p)
+        for p in original_files
+        if Path(p).suffix.lower() in SOURCE_EXTENSIONS
+        and not (Path(p).name.startswith("test_") or Path(p).name.endswith("_test.py"))
+    }
+    starts_with_create = bool(
+        re.match(
+            r"^\s*(?:#+\s*Plan:\s*)?(?:please\s+)?(?:build|create|generate|develop|make|implement)\b",
+            affirmative,
+            re.I,
+        )
+    )
+    has_create_verb = bool(
+        re.search(r"\b(?:build|create|generate|develop|make|implement)\b", affirmative, re.I)
+    )
+    if not existing_sources and has_create_verb:
+        return True
+    if starts_with_create:
+        # Even if workspace contains unrelated files, creating new targets or a new named app
+        # must follow creation/generation instead of repair-only restrictions.
+        if explicit_new_files or re.search(
+            r"\b(?:new\s+(?:app|application|web|site|project|game|tool|script|file)|"
+            r"(?:three|two|multi)[- ]file|web\s+app(?:lication)?|index\.html)\b",
+            affirmative,
+            re.I,
+        ):
+            return True
+        if not re.search(
+            r"\bexisting\s+(?:app(?:lication)?|project|code|script|file|program|bug|issue)\b",
+            affirmative,
+            re.I,
+        ):
+            return True
+    return False
 
 
 def is_existing_enhancement_task(
@@ -415,6 +617,31 @@ def resolve_repair_targets(
                     )
                 )
             )
+            if not cross_file_signals and has_web_siblings:
+                ui_repair_intent = bool(
+                    re.search(
+                        r"\b(?:blank\s+screen|empty\s+(?:page|root|shell|dom|container)|"
+                        r"render(?:ing|ed)?|missing\s+(?:dom|element|control|id)|"
+                        r"not\s+(?:working|rendering|recalculat|updat)|ui\b|interface\b)\b",
+                        affirmative,
+                        re.I,
+                    )
+                )
+                has_coupled_workspace_defects = False
+                if workspace is not None and not ui_repair_intent:
+                    try:
+                        ws_issues = integration_issues(workspace, objective=task)
+                        has_coupled_workspace_defects = any(
+                            any(s in iss for s in explicit_sources)
+                            and any(
+                                sib in iss
+                                for sib in non_init_sources - explicit_sources
+                            )
+                            for iss in ws_issues
+                        )
+                    except Exception:
+                        has_coupled_workspace_defects = False
+                cross_file_signals = ui_repair_intent or has_coupled_workspace_defects
             if cross_file_signals:
                 explicit_parents = {Path(p).parent for p in explicit_sources}
                 coupled = {
@@ -577,6 +804,10 @@ class _ControllerWorkerAgent(BaseAgent):
         self.runtime_requested = runtime_requested
 
     def execute(self, task: WorkflowTask, context: AgentContext) -> AgentResult:
+        if reason := self.shared_state.get("blocked_creation"):
+            return AgentResult(
+                task_id=task.task_id, agent_id=self.agent_id, status=Status.FAILED, error=reason
+            )
         expected = list(task.expected_artifacts or [])
         if expected:
             all_present = all(
@@ -640,6 +871,8 @@ class _ControllerWorkerAgent(BaseAgent):
             )
             or (
                 task.task_id == "task-coherent"
+                and (self.shared_state.get("had_explicit_contracts")
+                     or any(Path(p).suffix in {".html", ".htm"} for p in expected))
                 and expected
                 and 2 <= len(expected) <= 6
                 and all(
@@ -814,9 +1047,17 @@ class _ControllerWorkerAgent(BaseAgent):
             self.tool_registry.authorized_artifacts = self.shared_state["repair_targets"]
             self.tool_registry.enforce_existing_only = True
         elif expected:
-            self.tool_registry.authorized_artifacts = set(expected) | self.shared_state.get(
-                "enhancement_sources", set()
-            )
+            enhancement_sources = self.shared_state.get("enhancement_sources", set())
+            if self.shared_state.get("had_explicit_contracts") or task.task_id == "task-coherent":
+                self.tool_registry.authorized_artifacts = (
+                    (auth_base | set(expected) | enhancement_sources)
+                    if auth_base
+                    else (set(expected) | enhancement_sources)
+                )
+            elif enhancement_sources:
+                self.tool_registry.authorized_artifacts = set(expected) | enhancement_sources
+            else:
+                self.tool_registry.authorized_artifacts = None
             self.tool_registry.enforce_existing_only = False
         elif task.task_id == "integration-wiring":
             self.tool_registry.authorized_artifacts = auth_base or None
@@ -918,6 +1159,11 @@ class _ControllerWorkerAgent(BaseAgent):
                     ):
                         stalled.append(tpath)
                     break
+        if (
+            unit_result.final_state == AgentState.BLOCKED
+            and unit_result.evidence.authorization_blocked
+        ):
+            self.shared_state["blocked_creation"] = unit_result.final_message
         acc: AgentRunResult | None = self.shared_state.get("run_result")
         if acc is None:
             self.shared_state["run_result"] = unit_result
@@ -925,13 +1171,24 @@ class _ControllerWorkerAgent(BaseAgent):
             acc.tool_history.extend(unit_result.tool_history)
             acc.step_diagnostics.extend(unit_result.step_diagnostics)
             acc.step_count += unit_result.step_count
-            acc.final_state = unit_result.final_state
-            acc.final_message = unit_result.final_message
+            preserve_completed = (
+                acc.final_state == AgentState.COMPLETED
+                and not unit_result.is_success
+                and not unit_result.evidence.files_created
+                and not unit_result.evidence.files_modified
+                and (
+                    task.task_id == "integration-wiring"
+                    or task.task_id.startswith("recover-")
+                )
+            )
+            if not preserve_completed:
+                acc.final_state = unit_result.final_state
+                acc.final_message = unit_result.final_message
+                acc.evidence.verification_status = unit_result.evidence.verification_status
+                acc.evidence.unverified_requirements = unit_result.evidence.unverified_requirements
             acc.evidence.files_created.update(unit_result.evidence.files_created)
             acc.evidence.files_modified.update(unit_result.evidence.files_modified)
             acc.evidence.files_read.update(unit_result.evidence.files_read)
-            acc.evidence.verification_status = unit_result.evidence.verification_status
-            acc.evidence.unverified_requirements = unit_result.evidence.unverified_requirements
             acc.evidence.tests_passed = (
                 acc.evidence.tests_passed or unit_result.evidence.tests_passed
             )
@@ -1041,11 +1298,14 @@ class _ControllerWorkerAgent(BaseAgent):
             )
             run_result.evidence.files_read[target_rel] = orig_digest
 
+            baseline_issues = integration_issues(
+                self.workspace, objective=original_task
+            )
             findings = _repair_findings(
                 self.workspace,
                 original_task,
                 repair_targets,
-                integration_issues(self.workspace),
+                baseline_issues,
             )
             fence = {
                 ".py": "python",
@@ -1210,6 +1470,7 @@ class _ControllerWorkerAgent(BaseAgent):
                         last_candidate = candidate
                         prompt_text = base_prompt + "\nCorrection required: " + last_error
                         continue
+                repeated_same = last_candidate is not None and candidate == last_candidate
                 last_candidate = candidate
                 val_errors = self._validate_candidate_source(
                     target_rel=target_rel,
@@ -1219,7 +1480,30 @@ class _ControllerWorkerAgent(BaseAgent):
                     original_task=original_task,
                     reqs=reqs,
                     list_json_files=list_json_files,
+                    json_schemas=inspect_workspace_json_schemas(
+                        {
+                            p.relative_to(self.workspace).as_posix(): p.read_text(
+                                encoding="utf-8-sig", errors="replace"
+                            )
+                            for p in entries(self.workspace)
+                            if p.is_file()
+                            and p.suffix.lower() == ".json"
+                            and p.stat().st_size <= 50000
+                        }
+                    ),
                 )
+                if not val_errors and suffix in {".html", ".htm", ".css", ".js", ".mjs"}:
+                    staged_errors = self._validate_candidate_bundle(
+                        candidates={target_rel: assembled if symbol else candidate},
+                        orig_sources={target_rel: full_source},
+                        is_existing_bundle=True,
+                        plan=None,
+                    )
+                    val_errors.extend(
+                        _compare_repair_defects(
+                            baseline_issues, staged_errors, {target_rel}
+                        )
+                    )
                 if val_errors:
                     last_error = "; ".join(val_errors)
                     prompt_text = self._build_correction_prompt(
@@ -1229,7 +1513,7 @@ class _ControllerWorkerAgent(BaseAgent):
                         orig_source,
                         preserve_line,
                         last_error,
-                        last_candidate,
+                        None if repeated_same else last_candidate,
                     )
                     continue
 
@@ -1304,6 +1588,9 @@ class _ControllerWorkerAgent(BaseAgent):
             run_result.final_message = (
                 f"Candidate-first repair exhausted ({last_error}); original {target_rel!r} kept."
             )
+            self.shared_state.setdefault("candidate_rejection_reasons", []).append(
+                f"{target_rel}: {last_error}"
+            )
             self.shared_state["run_result"] = run_result
             self.shared_state["candidate_first_exhausted"] = True
             return AgentResult(
@@ -1372,6 +1659,7 @@ class _ControllerWorkerAgent(BaseAgent):
         original_task: str,
         reqs: dict,
         list_json_files: list[str] | None = None,
+        json_schemas: dict[str, dict[str, object]] | None = None,
         require_changed: bool = True,
     ) -> list[str]:
         if require_changed and candidate == orig_source:
@@ -1381,30 +1669,92 @@ class _ControllerWorkerAgent(BaseAgent):
             try:
                 tree = ast.parse(candidate)
             except SyntaxError as exc:
-                return [f"SyntaxError at line {exc.lineno}: {exc.msg}"]
+                lines = candidate.splitlines()
+                line_idx = (exc.lineno or 1) - 1
+                bad_line = lines[line_idx].strip() if 0 <= line_idx < len(lines) else ""
+                snippet = f" (`{bad_line[:120]}`)" if bad_line else ""
+                hint = (
+                    " Use separate print() calls, explicit '\\\\n' escape sequences, or triple "
+                    "quotes instead of raw physical newlines inside quotes."
+                    if "unterminated string" in (exc.msg or "").lower()
+                    or "eol" in (exc.msg or "").lower()
+                    else ""
+                )
+                return [f"SyntaxError at line {exc.lineno}: {exc.msg}{snippet}.{hint}"]
             errors.extend(python_source_inconsistencies(candidate, tree))
             errors.extend(storage_requirement_conflicts(original_task, candidate))
-            if (
-                list_json_files
-                and re.search(
-                    r"(?:\[\s*['\"]|\.get\(\s*['\"])(?:notes|items|records|entries)['\"]",
-                    candidate,
+            if _PLACEHOLDER_COMMENT_RE.search(candidate):
+                errors.append("contains placeholder/TODO implementation comment")
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    abstract = any(
+                        ast.unparse(d)
+                        in {"abstractmethod", "abc.abstractmethod", "overload", "typing.overload"}
+                        for d in node.decorator_list
+                    )
+                    if abstract:
+                        continue
+                    stmts = [
+                        s
+                        for s in node.body
+                        if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+                    ]
+                    if not stmts or all(
+                        isinstance(s, ast.Pass)
+                        or (
+                            isinstance(s, ast.Raise)
+                            and isinstance(s.exc, ast.Call)
+                            and isinstance(s.exc.func, ast.Name)
+                            and s.exc.func.id == "NotImplementedError"
+                        )
+                        for s in stmts
+                    ):
+                        errors.append(f"function '{node.name}' has a placeholder body")
+            schemas = dict(json_schemas or {})
+            for jrel in list_json_files or ():
+                schemas.setdefault(
+                    jrel,
+                    {
+                        "top_type": "list",
+                        "non_empty": True,
+                        "record_keys": None,
+                        "any_record_keys": set(),
+                        "dict_keys": None,
+                    },
                 )
-                and re.search(r"json\.load", candidate)
-            ):
-                errors.append(
-                    "JSON storage schema mismatch: existing data file uses a JSON list, "
-                    "not a dictionary wrapper."
-                )
+            json_errors, _ = json_persistence_issues({target_rel: candidate}, schemas)
+            errors.extend(
+                err.removeprefix(f"{target_rel}: ") for err in json_errors
+            )
         elif suffix in {".js", ".mjs", ".cjs"}:
             from yok_ai.tools.filesystem import _javascript_error
 
-            js_err = _javascript_error(Path(target_rel), candidate)
+            js_err = _javascript_error(Path(target_rel), candidate, orig_source)
             if js_err:
                 errors.append(js_err)
+            if re.search(
+                r"(?<![\w$.])document\s*\.\s*document\s*\.\s*(?:document\s*\.\s*)*"
+                r"(?:getElementById|querySelector|querySelectorAll|createElement|"
+                r"createTextNode|getElementsBy\w+|body|head|documentElement)\b",
+                candidate,
+            ) and not re.search(
+                r"\b(?:let|var|const|class|function|import)\s+document\b|"
+                r"\([^()]*\bdocument\b[^()]*\)\s*(?:=>|\{)|"
+                r"\bdocument\s*=>|\bdocument\.document\s*=",
+                candidate,
+            ):
+                errors.append("invalid native Document access through document.document")
             errors.extend(js_const_reassignments(candidate))
             errors.extend(js_unsafe_innerhtml_interpolations(candidate))
             errors.extend(js_unbound_event_handlers(candidate))
+            errors.extend(js_event_listener_issues(candidate))
+            errors.extend(js_delimiter_split_key_collisions(candidate))
+            errors.extend(js_swap_recalculation_warnings(candidate))
+            if _PLACEHOLDER_COMMENT_RE.search(candidate):
+                errors.append("contains placeholder/TODO implementation comment")
+            for fn_name, implemented in js_function_bodies(candidate).items():
+                if not implemented:
+                    errors.append(f"function '{fn_name}' has an empty placeholder body")
         elif suffix == ".css":
             with tempfile.TemporaryDirectory() as tmp_dir:
                 tmp_root = Path(tmp_dir)
@@ -1575,6 +1925,7 @@ class _ControllerWorkerAgent(BaseAgent):
             issues.extend(
                 integration_issues(
                     tmp_root,
+                    objective=getattr(self, "shared_state", {}).get("original_task", ""),
                     entry_point=entry,
                     technology_stack=plan.technology_stack if plan else None,
                 )
@@ -1629,15 +1980,28 @@ class _ControllerWorkerAgent(BaseAgent):
             lines.extend(
                 [
                     "- Every document.getElementById/querySelector ID in JS MUST match an id in "
-                    "HTML.",
+                    "HTML or an element dynamically constructed and mounted before the lookup; "
+                    "never write an empty root container unless JS renders controls into it.",
+                    "- Use valid 'document.<method>' calls (NEVER 'document.document').",
+                    "- CSS sizing properties (font-size, padding, margin, gap, width, height) "
+                    "must resolve to lengths, NEVER literal color hex variables.",
+                    "- Do not collide delimiter characters (e.g. 'km/h') with '.split(\"/\")[1]'.",
                     "- In JS, declare mutable collections/state with 'let' (NEVER reassign const).",
                     "- Render user text safely with document.createElement and .textContent "
                     "(use .innerHTML = '' only to clear containers; NEVER assign "
                     ".innerHTML = `...` template HTML strings).",
                     "- Keep browser scripts non-module unless HTML loads <script type='module'>.",
                     "- Implement every interactive feature requested by the user completely "
-                    "(wire all event listeners, controls, state updates, and persistence; "
-                    "no stubs).",
+                    "(wire all event listeners, controls, state updates, swap/reset "
+                    "recalculations, domain formulas such as affine temperature offsets, "
+                    "and persistence; no stubs).",
+                    "- Register DOM event listeners using standard event names ('click', "
+                    "'submit', 'input', 'change' — NEVER 'onclick' or 'on*' attribute names), "
+                    "pass a callback reference or arrow function (NEVER invoke 'fn()' during "
+                    "registration), and mutate visible DOM elements/text/state inside handlers.",
+                    "- Ensure initialization runs AFTER DOM elements exist: place <script> at "
+                    "the end of <body>, use defer/type='module', or wrap DOM lookups in "
+                    "document.addEventListener('DOMContentLoaded', ...).",
                 ]
             )
         if plan and not is_existing_bundle:
@@ -1766,6 +2130,7 @@ class _ControllerWorkerAgent(BaseAgent):
             )
             existing_issues = integration_issues(
                 self.workspace,
+                objective=original_task,
                 entry_point=plan.entry_point if plan else None,
                 technology_stack=plan.technology_stack if plan else None,
             )
@@ -1776,6 +2141,17 @@ class _ControllerWorkerAgent(BaseAgent):
                 "requested file inside a single fenced code block without tool calls."
             )
 
+            workspace_json_schemas = inspect_workspace_json_schemas(
+                {
+                    p.relative_to(self.workspace).as_posix(): p.read_text(
+                        encoding="utf-8-sig", errors="replace"
+                    )
+                    for p in entries(self.workspace)
+                    if p.is_file()
+                    and p.suffix.lower() == ".json"
+                    and p.stat().st_size <= 50000
+                }
+            )
             candidates: dict[str, str] = {}
 
             def _peer_context(current_rel: str) -> str:
@@ -1787,13 +2163,39 @@ class _ControllerWorkerAgent(BaseAgent):
                 for peer in ordered_targets:
                     if peer == current_rel:
                         continue
-                    if cur_suf in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"} and Path(
-                        peer
-                    ).suffix.lower() in {".css", ".scss"}:
+                    peer_suf = Path(peer).suffix.lower()
+                    if cur_suf in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"} and peer_suf in {
+                        ".css",
+                        ".scss",
+                    }:
                         continue
                     src = candidates.get(peer) or orig_sources.get(peer)
                     if not src:
                         continue
+                    if (
+                        cur_suf in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+                        and peer_suf in {".html", ".htm"}
+                    ):
+                        try:
+                            hp = AssetParser()
+                            hp.feed(src)
+                            mode_desc = (
+                                "type='module' (use ES imports/exports cleanly)"
+                                if any(m for _, m in hp.script_tags)
+                                else "classic <script> (do NOT use ES import/export keywords)"
+                            )
+                            _handlers = sorted({fn for _, fn in hp.inline_handlers})[:12]
+                            _buttons = [
+                                bid for bid, _btype, _pf, _inl in hp.buttons if bid
+                            ][:12]
+                            blocks.append(
+                                f"Parsed HTML contract from {peer}: script_mode={mode_desc}; "
+                                f"ids={sorted(hp.element_ids)[:25]}; "
+                                f"buttons={_buttons}; "
+                                f"inline_handlers={_handlers}"
+                            )
+                        except Exception:
+                            pass
                     tag = "Updated" if peer in candidates else "Current"
                     snippet = src[:budget_chars]
                     blocks.append(f"{tag} {peer} (peer context):\n```\n{snippet}\n```")
@@ -1803,7 +2205,11 @@ class _ControllerWorkerAgent(BaseAgent):
                 return ("\n\n".join(blocks) + "\n\n") if blocks else ""
 
             def _draft_file(
-                rel: str, extra_errors: str = "", *, probe_first: bool = False
+                rel: str,
+                extra_errors: str = "",
+                *,
+                probe_first: bool = False,
+                omit_prev_draft: bool = False,
             ) -> str | None:
                 suffix = Path(rel).suffix.lower()
                 fence = self._fence_for_suffix(suffix)
@@ -1823,10 +2229,20 @@ class _ControllerWorkerAgent(BaseAgent):
                     if extra_errors
                     else ""
                 )
-                orig_block = f"Current {rel}:\n```{fence}\n{orig}\n```\n\n" if orig else ""
+                has_prev_cand = bool(
+                    extra_errors
+                    and not omit_prev_draft
+                    and rel in candidates
+                    and candidates[rel] != orig
+                )
+                orig_block = (
+                    f"Current {rel}:\n```{fence}\n{orig}\n```\n\n"
+                    if orig and not has_prev_cand
+                    else ""
+                )
                 prev_cand_block = (
-                    f"Previous draft {rel}:\n```{fence}\n{candidates[rel][:5000]}\n```\n\n"
-                    if extra_errors and rel in candidates and candidates[rel] != orig
+                    f"Previous draft {rel}:\n```{fence}\n{candidates[rel][:10000]}\n```\n\n"
+                    if has_prev_cand
                     else ""
                 )
                 repair_directive = (
@@ -1925,6 +2341,7 @@ class _ControllerWorkerAgent(BaseAgent):
                         original_task=original_task,
                         reqs=reqs,
                         list_json_files=list_json_files,
+                        json_schemas=workspace_json_schemas,
                         require_changed=False,
                     )
                     if not val_errs:
@@ -1934,6 +2351,9 @@ class _ControllerWorkerAgent(BaseAgent):
                     prompt_text = _retry_prompt(last_err, None if repeated_same else last_cand)
                 run_result.final_message = (
                     f"Multi-file candidate generation failed for {rel!r}: {last_err}"
+                )
+                self.shared_state.setdefault("candidate_rejection_reasons", []).append(
+                    f"{rel}: {last_err}"
                 )
                 return None
 
@@ -1955,13 +2375,30 @@ class _ControllerWorkerAgent(BaseAgent):
                     )
                 candidates[rel] = drafted
 
+            def _blocking_bundle_issues(raw_issues: list[str]) -> list[str]:
+                filtered = [
+                    issue
+                    for issue in raw_issues
+                    if not _is_nonblocking_advisory(issue)
+                ]
+                if is_existing_bundle:
+                    filtered.extend(
+                        _compare_repair_defects(
+                            existing_issues, raw_issues, set(ordered_targets)
+                        )
+                    )
+                return list(dict.fromkeys(filtered))
+
             # Whole-bundle cross-file validation + bounded correction rounds
-            bundle_issues = self._validate_candidate_bundle(
-                candidates=candidates,
-                orig_sources=orig_sources,
-                is_existing_bundle=is_existing_bundle,
-                plan=plan,
+            bundle_issues = _blocking_bundle_issues(
+                self._validate_candidate_bundle(
+                    candidates=candidates,
+                    orig_sources=orig_sources,
+                    is_existing_bundle=is_existing_bundle,
+                    plan=plan,
+                )
             )
+            last_round_draft: dict[str, str] = {}
             for _round in range(2):
                 if not bundle_issues:
                     break
@@ -1974,16 +2411,27 @@ class _ControllerWorkerAgent(BaseAgent):
                 if not offending:
                     offending = list(ordered_targets)
                 issue_summary = "\n".join(f"- {i}" for i in bundle_issues[:10])
+                before_round = dict(candidates)
                 for rel in offending:
-                    fixed = _draft_file(rel, extra_errors=issue_summary)
+                    prev_draft = candidates.get(rel, "")
+                    omit_prev = prev_draft == last_round_draft.get(rel)
+                    last_round_draft[rel] = prev_draft
+                    fixed = _draft_file(
+                        rel, extra_errors=issue_summary, omit_prev_draft=omit_prev
+                    )
                     if fixed is not None and fixed != "__PROBE_TOOL_CALL__":
                         candidates[rel] = fixed
-                bundle_issues = self._validate_candidate_bundle(
-                    candidates=candidates,
-                    orig_sources=orig_sources,
-                    is_existing_bundle=is_existing_bundle,
-                    plan=plan,
+                bundle_issues = _blocking_bundle_issues(
+                    self._validate_candidate_bundle(
+                        candidates=candidates,
+                        orig_sources=orig_sources,
+                        is_existing_bundle=is_existing_bundle,
+                        plan=plan,
+                    )
                 )
+
+                if candidates == before_round:
+                    break
 
             if bundle_issues:
                 run_result.final_state = AgentState.FAILED
@@ -1991,6 +2439,9 @@ class _ControllerWorkerAgent(BaseAgent):
                 run_result.final_message = (
                     "Coherent multi-file candidate validation failed: "
                     + "; ".join(bundle_issues[:5])
+                )
+                self.shared_state.setdefault("candidate_rejection_reasons", []).extend(
+                    bundle_issues[:5]
                 )
                 self.shared_state["run_result"] = run_result
                 self.shared_state["candidate_first_exhausted"] = True
@@ -2077,6 +2528,8 @@ class _ControllerWorkerAgent(BaseAgent):
                         "BLOCKED" if blocked else "VERIFICATION_INCOMPLETE"
                     )
                     run_result.final_message = err_msg
+                    self.shared_state.setdefault("rolled_back_files", []).extend(written_so_far)
+                    self.shared_state.setdefault("candidate_rejection_reasons", []).append(err_msg)
                     self.shared_state["run_result"] = run_result
                     self.shared_state["candidate_first_exhausted"] = True
                     return AgentResult(
@@ -2253,14 +2706,14 @@ class RoleClient(LLMClient):
             role = (
                 "debugger"
                 if self.debugger_active
-                or any(
+                or (any(str(m.role) == "tool" for m in request.messages) and any(
                     marker in latest
                     for marker in (
                         "Recovery Instruction:",
                         "Test Failure Diagnostic:",
                         "Command Failure Diagnostic:",
                     )
-                )
+                ))
                 else "developer"
             )
             messages = [m.model_copy(deep=True) for m in request.messages]
@@ -2557,7 +3010,8 @@ def _select_execution_strategy(
     if implementation_only or len(deliverables) <= 1:
         return "COHERENT"
     if (
-        2 <= len(deliverables) <= 6
+        not had_explicit_contracts
+        and 2 <= len(deliverables) <= 6
         and any(Path(d).suffix.lower() in {".html", ".htm"} for d in deliverables)
         and all(
             Path(d).suffix.lower() in {".html", ".htm", ".css", ".js", ".mjs", ".ts"}
@@ -2606,9 +3060,13 @@ def run_multi_model(
     command_tool=None,
     observer=None,
     strict_verification: bool = False,
+    original_objective: str | None = None,
+    approved_files: tuple[str, ...] = (),
 ) -> MultiModelResult:
     """No persistent config changes, fallback, host commands, or checkpoint resume."""
-    if not task.strip() or not 1 <= max_steps <= 100:
+    planning_context = task
+    task = (original_objective or task).strip()
+    if not task or not 1 <= max_steps <= 100:
         raise ValueError("Task must be nonempty and max-steps must be between 1 and 100")
     if cloud_review and (local_only or not share_files):
         raise ValueError("Cloud review requires cloud mode and explicit --share-file paths")
@@ -2619,8 +3077,29 @@ def run_multi_model(
     if keep_alive is not None and not re.fullmatch(r"(?:0|[0-9]{1,4}(?:s|m|h))", keep_alive):
         raise ValueError("keep-alive must be 0 or a bounded Ollama duration, e.g. 5m")
     workspace = workspace.resolve()
-    filesystem_only = bool(
+    raw_no_shell_cmd = bool(
         re.search(r"\bdo not (?:execute|run) (?:any )?(?:shell )?commands\b", task, re.I)
+    )
+    explicit_app_no_exec = bool(
+        re.search(
+            r"\b(?:do not|don't|never)\s+(?:automatically\s+)?(?:execute|run|launch|start)\s+"
+            r"(?:the\s+|generated\s+)?(?:app(?:lication)?|server|program|site|website|gui|browser)\b",
+            task,
+            re.I,
+        )
+    )
+    filesystem_only = bool(
+        raw_no_shell_cmd
+        and not explicit_app_no_exec
+        and (
+            quick
+            or re.search(r"\bshell\s+commands\b", task, re.I)
+            or not re.search(
+                r"\b(?:html|css|javascript|web\s*app|application|program|game|to-?do|calculator|converter)\b",
+                task,
+                re.I,
+            )
+        )
     )
     assignments = {
         role: resolve_role_model(role, config)
@@ -2657,61 +3136,12 @@ def run_multi_model(
         else IsolatedCommandTool(approve, execution_image)
     )
     registry = create_mvp_registry(approve, None if filesystem_only else command_tool)
-    read_only_task = bool(
-        re.search(
-            r"\bdo\s+not\s+(?:modify|edit|change|write|create|delete|mutate|alter)\s+"
-            r"(?:any\s+)?(?:working\s+|existing\s+|source\s+|project\s+)?files?\b|"
-            r"\bread[\s-]+only\b",
-            task,
-            re.I,
-        )
-    )
-    implementation_only = bool(re.search(r"\b(?:fix|repair|debug|diagnos\w*)\b", task, re.I))
-    preserve_tests = bool(
-        re.search(
-            r"\bpreserve\s+(?:\w+\s+){0,3}tests\b|"
-            r"\bdo not\s+(?:modify|change|add|update|create)\s+(?:\w+\s+){0,2}tests\b",
-            task,
-            re.I,
-        )
-    )
-    if (
-        not _exclusive_target(task)
-        and not preserve_tests
-        and re.search(
-            r"\b(?:add|extend|update|modify|change|create)\s+(?:\w+\s+){0,2}tests\b", task, re.I
-        )
-    ):
-        implementation_only = False
-    implementation_only = implementation_only or bool(_exclusive_target(task))
+    affirmative_task = _strip_non_action_clauses(task)
     original_files = {
         p.relative_to(workspace).as_posix(): registry.digest(p)
         for p in entries(workspace)
         if p.is_file()
     }
-    strict_mode = bool(
-        strict_verification or getattr(config.verification, "strict_semantic", False)
-    )
-    error_reported = bool(
-        original_files
-        and re.search(
-            r"\b(?:traceback|[a-z_]*error|[a-z_]*exception|"
-            r"crash(?:es|ed|ing)?|reported\s+error|fails?|failure)\b",
-            task,
-            re.I,
-        )
-        and not re.search(r"^\s*(?:build|create|generate)\s+(?:a|an)\b", task, re.I)
-    )
-    if error_reported or (
-        implementation_only
-        and re.search(
-            r"\b(?:traceback|[a-z_]*error|[a-z_]*exception|crash\w*|fail\w*)\b",
-            task,
-            re.I,
-        )
-    ):
-        implementation_only = True
-        client.debugger_active = True
     original_tests = {
         p.relative_to(workspace).as_posix(): registry.digest(p)
         for p in entries(workspace)
@@ -2723,6 +3153,95 @@ def run_multi_model(
             or "tests" in p.relative_to(workspace).parts
         )
     }
+    explicit_new_files = {
+        ref
+        for raw_ref in extract_task_requirements(affirmative_task)["files"]
+        for ref in [normalize_workspace_rel_path(raw_ref)]
+        if ref
+        and Path(ref).suffix.lower() in SOURCE_EXTENSIONS
+        and ref not in original_files
+        and not any(
+            orig == ref or orig.endswith("/" + ref) or ("/" not in ref and Path(orig).name == ref)
+            for orig in original_files
+        )
+    }
+    greenfield_generation = is_greenfield_generation_task(task, original_files, explicit_new_files)
+    read_only_task = bool(
+        re.search(
+            r"\bdo\s+not\s+(?:modify|edit|change|write|create|delete|mutate|alter)\s+"
+            r"(?:any\s+)?(?:working\s+|source\s+|project\s+)?files?\b|"
+            r"\bread[\s-]+only\b",
+            task,
+            re.I,
+        )
+        or (
+            re.search(
+                r"\bdo\s+not\s+(?:modify|edit|change|touch|alter)\s+(?:any\s+)?existing\s+files?\b",
+                task,
+                re.I,
+            )
+            and not (greenfield_generation or explicit_new_files)
+        )
+    )
+    implementation_only = (
+        not greenfield_generation
+        and bool(re.search(r"\b(?:fix|repair|debug|diagnos\w*)\b", affirmative_task, re.I))
+    )
+    preserve_tests = bool(
+        re.search(
+            r"\bpreserve\s+(?:\w+\s+){0,3}tests\b|"
+            r"\bdo not\s+(?:modify|change|add|update|create)\s+(?:\w+\s+){0,2}tests\b",
+            task,
+            re.I,
+        )
+    )
+    if (
+        not _exclusive_target(affirmative_task)
+        and not preserve_tests
+        and re.search(
+            r"\b(?:add|extend|update|modify|change|create)\s+(?:\w+\s+){0,2}tests\b", task, re.I
+        )
+    ):
+        implementation_only = False
+    implementation_only = implementation_only or bool(_exclusive_target(affirmative_task))
+    action = re.search(
+        r"\b(create|build|generate|develop|implement|make|repair|fix|debug|diagnose)\b",
+        affirmative_task, re.I,
+    )
+    fresh_generation = (
+        (
+            not original_files
+            and action
+            and action[1].lower() in {"create", "build", "generate", "develop", "implement", "make"}
+        )
+        or greenfield_generation
+    )
+    if fresh_generation:
+        implementation_only = False
+    strict_mode = bool(
+        strict_verification or getattr(config.verification, "strict_semantic", False)
+    )
+    error_reported = bool(
+        not fresh_generation
+        and original_files
+        and re.search(
+            r"\b(?:traceback|[a-z_]*error|[a-z_]*exception|"
+            r"crash(?:es|ed|ing)?|reported\s+error|fails?|failure)\b",
+            affirmative_task,
+            re.I,
+        )
+    )
+    if error_reported or (
+        not fresh_generation
+        and implementation_only
+        and re.search(
+            r"\b(?:traceback|[a-z_]*error|[a-z_]*exception|crash\w*|fail\w*)\b",
+            affirmative_task,
+            re.I,
+        )
+    ):
+        implementation_only = True
+        client.debugger_active = True
     testing_requested_early = bool(extract_task_requirements(task).get("tests")) or (
         not preserve_tests
         and bool(
@@ -2733,20 +3252,9 @@ def run_multi_model(
             )
         )
     )
-    explicit_new_files = {
-        ref
-        for raw_ref in extract_task_requirements(task)["files"]
-        for ref in [normalize_workspace_rel_path(raw_ref)]
-        if ref
-        and Path(ref).suffix.lower() in SOURCE_EXTENSIONS
-        and ref not in original_files
-        and not any(
-            orig == ref or orig.endswith("/" + ref) or ("/" not in ref and Path(orig).name == ref)
-            for orig in original_files
-        )
-    }
     enhancement_candidate = (
         not implementation_only
+        and not fresh_generation
         and not read_only_task
         and not filesystem_only
         and not testing_requested_early
@@ -2761,16 +3269,16 @@ def run_multi_model(
     enhancement_requested = enhancement_candidate and len(candidate_targets_raw) == 1
     enhancement_multi_requested = enhancement_candidate and 2 <= len(candidate_targets_raw) <= 6
     focused_existing = implementation_only or enhancement_requested or enhancement_multi_requested
-    analysis_only = bool(
-        re.match(
-            r"\s*(?:please\s+)?(?:analy[sz]e|explain|review|summarize|inspect|plan)\b", task, re.I
+    analysis_only = is_pure_analysis_task(task)
+    explicit_cmd_requested = bool(
+        re.search(
+            r"\b(?:run|execute)\s+(?:(?:the|existing|all)\s+)*(?:pytest|tests?|test suite)\b|"
+            r"\b(?:run|execute)\s+['\"]?(?:python|pytest|node)\b|\brun_shell_command\b",
+            affirmative_task,
+            re.I,
         )
     )
-    analysis_only = (analysis_only or read_only_task) and not re.search(
-        r"\b(?:run|execute)\s+(?:(?:the|existing|all)\s+)*(?:pytest|tests?|test suite)\b",
-        task,
-        re.I,
-    )
+    analysis_only = (analysis_only or read_only_task) and not explicit_cmd_requested
     if analysis_only:
         read_only_task = True
         requested_paths = extract_task_requirements(task)["files"]
@@ -2823,7 +3331,7 @@ def run_multi_model(
         inspection = registry.execute("list_directory", {"path": "."}, ToolContext(workspace))
         if not inspection.success:
             raise ValueError("Initial workspace inspection failed")
-        prompt = task
+        prompt = planning_context
         plan = None
         had_explicit_contracts = False
         if not quick:
@@ -2863,7 +3371,7 @@ def run_multi_model(
                         else None
                     ),
                 )
-                plan = planner.generate_plan(task)
+                plan = planner.generate_plan(planning_context)
                 had_explicit_contracts = bool(
                     plan.module_contracts or plan.entry_point or plan.shared_data_contracts
                 )
@@ -2900,25 +3408,38 @@ def run_multi_model(
                 "test suite to reproduce the failure; inspect the failing test and implementation. "
                 "Fix only approved implementation files, then rerun the unchanged tests."
             )
-        testing_requested = bool(extract_task_requirements(task).get("tests"))
+        prohibit_tests = bool(re.search(
+            r"\b(?:do\s+not|don't|never|without)\b[^.;\n]{0,80}\b(?:write|generate|create)\s+"
+            r"(?:any\s+|application\s+)?tests?\b", task, re.I,
+        ))
+        prohibit_runtime = bool(
+            filesystem_only
+            or re.search(
+                r"\b(?:do\s+not|don't|never|without)\b[^.;\n]{0,80}\b"
+                r"(?:automatically\s+)?(?:run|execute|launch|start|invoke)\b",
+                task,
+                re.I,
+            )
+        )
+        testing_requested = not prohibit_tests and bool(
+            extract_task_requirements(task).get("tests")
+        )
         runtime_requested = not filesystem_only and bool(
             re.search(
                 r"\b(?:run|execute|invoke)\s+(?:the |existing |all )*(?:tests?\b|pytest\b|"
                 r"test suite\b|application\b|program\b|script\b)|\brun_shell_command\b",
-                task,
+                affirmative_task,
                 re.I,
             )
         )
         if (
             supplied_command_tool
             and not filesystem_only
-            and implementation_only
-            and original_tests
-            and preserve_tests
+            and (testing_requested or (implementation_only and original_tests and preserve_tests))
         ):
             runtime_requested = True
         registry.allow_test_creation = testing_requested and not focused_existing
-        runtime_requested = runtime_requested and not analysis_only
+        runtime_requested = runtime_requested and not analysis_only and not prohibit_runtime
         registry.runtime_requested = runtime_requested
         registry.static_repair = focused_existing and not runtime_requested
         if not runtime_requested:
@@ -2937,7 +3458,10 @@ def run_multi_model(
 
             test_first = bool(re.search(r"\btest[- ]first\b", task, re.I))
             deliverables = sorted(
-                extract_task_requirements(task)["files"],
+                set(extract_task_requirements(task)["files"]) | {
+                    safe_path(workspace, name, root_ok=False).relative_to(workspace).as_posix()
+                    for name in approved_files
+                },
                 key=lambda name: (is_test(name) != test_first, name),
             )
             registry.required_test_files = tuple(name for name in deliverables if is_test(name))
@@ -3005,7 +3529,9 @@ def run_multi_model(
 
             def pending_assignment():
                 missing = [
-                    name for name in deliverables if not safe_path(workspace, name).is_file()
+                    name for name in deliverables
+                    if name not in registry.retired_paths
+                    and not safe_path(workspace, name).is_file()
                 ]
                 if not missing:
                     return ""
@@ -3194,6 +3720,16 @@ def run_multi_model(
         )
         if repair_targets is not None:
             narrow_targets = set(repair_targets)
+        orig_baseline_issues = (
+            integration_issues(
+                workspace,
+                objective=task,
+                entry_point=plan.entry_point if plan else None,
+                technology_stack=plan.technology_stack if plan else None,
+            )
+            if focused_existing and not read_only_task and not filesystem_only
+            else []
+        )
         shared_state: dict = {
             "repair_targets": repair_targets,
             "enhancement_sources": (
@@ -3250,7 +3786,15 @@ def run_multi_model(
             had_explicit_contracts=had_explicit_contracts,
             quick=quick,
         )
-        if not focused_existing and not read_only_task and not filesystem_only and deliverables:
+        filesystem_sequence = bool(
+            re.search(r"\b(?:rename|move|delete)\b", task, re.I)
+            and deliverables
+            and all(Path(name).suffix not in SOURCE_EXTENSIONS for name in deliverables)
+        )
+        if runtime_requested and getattr(registry, "required_test_files", ()):
+            execution_strategy = "COHERENT"
+        if (not focused_existing and not read_only_task and not filesystem_only
+                and deliverables and not filesystem_sequence):
             ordered_deliverables = list(deliverables)
             if had_explicit_contracts and plan and plan.module_contracts:
                 deps_map = {
@@ -3334,12 +3878,15 @@ def run_multi_model(
             return remaining.max_output_tokens if remaining is not None else 0
 
         has_contracts = had_explicit_contracts
+        required_artifacts = dict.fromkeys([*deliverables, *planned_artifacts])
         missing_before_iw = [
-            name for name in planned_artifacts if not safe_path(workspace, name).is_file()
+            name for name in required_artifacts
+            if name not in registry.retired_paths and not safe_path(workspace, name).is_file()
         ]
         iw_issues = (
             integration_issues(
                 workspace,
+                objective=task,
                 entry_point=plan.entry_point if plan else None,
                 technology_stack=plan.technology_stack if plan else None,
             )
@@ -3348,6 +3895,7 @@ def run_multi_model(
         )
         if (
             len(code_deliverables) > 1
+            and not shared_state.get("blocked_creation")
             and not missing_before_iw
             and not read_only_task
             and not filesystem_only
@@ -3393,7 +3941,8 @@ def run_multi_model(
                 )
                 total_dispatches += iw_result.dispatch_count
                 total_order.extend(iw_result.execution_order)
-                wf_result = iw_result
+                if str(wf_result.state) != "COMPLETED" or str(iw_result.state) == "COMPLETED":
+                    wf_result = iw_result
 
         # Scheduler-driven bounded recovery for remaining deliverables or unresolved dependencies.
         for rec_round in range(1, 3 if strict_mode else 2):
@@ -3401,6 +3950,7 @@ def run_multi_model(
                 read_only_task
                 or filesystem_only
                 or budget.budget_exhausted
+                or shared_state.get("blocked_creation")
                 or shared_state.get("candidate_first_exhausted")
             ):
                 break
@@ -3412,6 +3962,7 @@ def run_multi_model(
             ]
             dep_now = integration_issues(
                 workspace,
+                objective=task,
                 entry_point=plan.entry_point if plan else None,
                 technology_stack=plan.technology_stack if plan else None,
             )
@@ -3497,7 +4048,8 @@ def run_multi_model(
                 context=AgentContext(run_id=rec_wf.run_id, workspace=workspace),
             )
             extra_budgets.append(rec_budget)
-            wf_result = rec_res
+            if str(wf_result.state) != "COMPLETED" or str(rec_res.state) == "COMPLETED":
+                wf_result = rec_res
             total_dispatches += rec_res.dispatch_count
             total_order.extend(rec_res.execution_order)
 
@@ -3537,6 +4089,7 @@ def run_multi_model(
         objective_defects = (
             integration_issues(
                 workspace,
+                objective=task,
                 entry_point=plan.entry_point if plan else None,
                 technology_stack=plan.technology_stack if plan else None,
             )
@@ -3599,8 +4152,9 @@ def run_multi_model(
                 comp_prompt = (
                     "Review actual workspace source against requirements. Report ONLY concrete "
                     "missing mandatory features, semantic logic defects, placeholders, or "
-                    "disconnected modules/UI bindings. Never suggest creating test files or "
-                    "running commands.\n"
+                    "disconnected modules/UI bindings (including interactive controls lacking "
+                    "valid event listeners or handlers failing to update requested "
+                    "DOM/state behavior). Never suggest creating test files or running commands.\n"
                     "For each item in 'findings', populate 'requirement_id', 'artifact', "
                     "'evidence' (exact symbol/DOM/logic proof), 'issue', 'severity', and "
                     "'repair_scope'. Never set complete=false with empty findings.\n"
@@ -3714,6 +4268,7 @@ def run_multi_model(
                             orchestration_info["execution_order"] = total_order
                             objective_defects = integration_issues(
                                 workspace,
+                                objective=task,
                                 entry_point=plan.entry_point if plan else None,
                                 technology_stack=plan.technology_stack if plan else None,
                             )
@@ -3754,7 +4309,14 @@ def run_multi_model(
                     review_unresolved = True
                     review_error = type(exc).__name__
 
-        advisory_notes = list(dict.fromkeys([*objective_defects, *model_review_findings]))
+        json_warnings = (
+            json_persistence_warnings(workspace)
+            if not read_only_task and not filesystem_only
+            else []
+        )
+        advisory_notes = list(
+            dict.fromkeys([*objective_defects, *json_warnings, *model_review_findings])
+        )
         if review_unresolved and not model_review_findings and not review_error:
             advisory_notes.append(
                 "Local completeness review was inconclusive; manual inspection recommended."
@@ -3785,7 +4347,8 @@ def run_multi_model(
             )
         review = None
         output = ""
-        if result.is_success and not any(t.success for t in result.tool_history):
+        if (result.is_success and not analysis_only
+                and not any(t.success for t in result.tool_history)):
             result.final_state = AgentState.FAILED
             result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
             result.final_message = (
@@ -3817,24 +4380,63 @@ def run_multi_model(
                 return False
 
         missing_deliverables = []
-        if not read_only_task and not filesystem_only:
+        if not read_only_task:
+            expected_delivery_paths = deliverables or (
+                []
+                if focused_existing
+                else [
+                    normalize_workspace_rel_path(f)
+                    for f in extract_task_requirements(_strip_non_action_clauses(task))["files"]
+                    if Path(f).suffix.lower() in SOURCE_EXTENSIONS
+                ]
+            )
             missing_deliverables = [
-                d_name for d_name in deliverables if not _is_workspace_file(d_name)
+                d_name for d_name in expected_delivery_paths
+                if d_name not in registry.retired_paths and not _is_workspace_file(d_name)
             ]
+        upstream_causes: list[str] = []
+        prior_final_msg = (result.final_message or "").strip()
+        cand_rejections = list(shared_state.get("candidate_rejection_reasons") or [])
+        rolled_back_files = list(shared_state.get("rolled_back_files") or [])
+        if blocked_reason := shared_state.get("blocked_creation"):
+            upstream_causes.append(str(blocked_reason))
+        if cand_rejections:
+            upstream_causes.append("candidate rejected (" + "; ".join(cand_rejections[:3]) + ")")
+        if (
+            prior_final_msg
+            and not prior_final_msg.startswith("Missing required deliverables:")
+            and prior_final_msg not in upstream_causes
+        ):
+            upstream_causes.append(prior_final_msg)
         if missing_deliverables:
             result.final_state = AgentState.FAILED
             result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
-            result.final_message = "Missing required deliverables: " + ", ".join(
-                missing_deliverables
+            upstream_note = (
+                f" Upstream cause: {'; '.join(dict.fromkeys(upstream_causes))[:500]}"
+                if upstream_causes
+                else ""
+            )
+            result.final_message = (
+                "Missing required deliverables: "
+                + ", ".join(missing_deliverables)
+                + (f".{upstream_note}" if upstream_note else "")
             )
         before = fingerprint(workspace)
         independent_passed = False
+        has_test_files = any(
+            Path(name).name.startswith("test_")
+            or Path(name).name.endswith("_test.py")
+            or "tests" in Path(name).parts
+            for name in before
+            if not name.endswith("/")
+        )
         # Independent fresh execution after the controller, on final filesystem contents.
         if result.is_success:
             if (
                 any(name.endswith(".py") for name in before)
                 and not filesystem_only
                 and runtime_requested
+                and (has_test_files or testing_requested)
             ):
                 verification = registry.execute(
                     "run_shell_command",
@@ -3949,7 +4551,7 @@ def run_multi_model(
                     "Cloud review raised blocking issues; review is advisory, not verification."
                 )
         budget.check()
-        filesystem_verified = filesystem_only and result.is_success
+        filesystem_verified = (filesystem_only or filesystem_sequence) and result.is_success
         has_mutation_success = any(
             t.success
             and t.tool_name
@@ -3966,6 +4568,7 @@ def run_multi_model(
                 )
             )
         )
+        completed_before_promotion = result.final_state == AgentState.COMPLETED
         if (
             not strict_mode
             and not result.is_success
@@ -3981,12 +4584,16 @@ def run_multi_model(
             and not result.errors
             and result.final_state != AgentState.BLOCKED
             and has_mutation_success
-            and str(wf_result.state) == "COMPLETED"
+            and (str(wf_result.state) == "COMPLETED" or completed_before_promotion)
         ):
             result.final_state = AgentState.COMPLETED
             result.evidence.verification_status = "VERIFIED"
 
-        if focused_existing and registry.static_repair and repair_targets is not None:
+        if (
+            focused_existing
+            and (registry.static_repair or repair_targets is not None)
+            and repair_targets is not None
+        ):
             changed_targets = [
                 name
                 for name in repair_targets
@@ -3996,14 +4603,19 @@ def run_multi_model(
                 issue
                 for issue in objective_defects
                 if any(issue.startswith(n + ":") for n in repair_targets)
+                and not _is_nonblocking_advisory(issue)
             ]
-            if not changed_targets or outstanding:
+            regression_errs = _compare_repair_defects(
+                orig_baseline_issues, objective_defects, repair_targets
+            )
+            all_outstanding = list(dict.fromkeys([*outstanding, *regression_errs]))
+            if not changed_targets or all_outstanding:
                 result.final_state = AgentState.FAILED
                 result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
                 kind_label = "repair" if implementation_only else "enhancement"
                 prior_msg = (result.final_message or "").strip()
                 result.final_message = (
-                    f"Partial {kind_label}: " + "; ".join(outstanding)
+                    f"Partial {kind_label}: " + "; ".join(all_outstanding)
                     if changed_targets
                     else (
                         f"Authorized {kind_label} target unchanged."
@@ -4042,9 +4654,19 @@ def run_multi_model(
         mandatory = [
             issue
             for issue in objective_defects
-            if "has a placeholder body" in issue or "has an empty placeholder body" in issue
+            if (
+                "has a placeholder body" in issue
+                or "circular self-import" in issue
+                or "relative import beyond package root" in issue
+                or "JSON storage schema mismatch" in issue
+                or mandatory_web_issue(issue)
+            )
         ]
-        if str(wf_result.state) != "COMPLETED" and result.is_success:
+        if (
+            str(wf_result.state) != "COMPLETED"
+            and result.is_success
+            and not completed_before_promotion
+        ):
             result.final_state = AgentState.FAILED
             result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
             result.final_message = f"Workflow ended in {wf_result.state}."
@@ -4054,10 +4676,12 @@ def run_multi_model(
             result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
             result.final_message = "; ".join(mandatory)
             filesystem_verified = False
-        if analysis_only and result.is_success:
+        if analysis_only and result.is_success and not missing_deliverables and not deliverables:
             result.evidence.verification_status = "ANALYZED"
         elif filesystem_verified:
-            result.evidence.verification_status = "FILESYSTEM_VERIFIED"
+            result.evidence.verification_status = (
+                "FILESYSTEM_OPERATIONS_VERIFIED" if filesystem_sequence else "FILESYSTEM_VERIFIED"
+            )
             result.final_message = (
                 "Filesystem operations verified. Application behavior not tested."
             )
@@ -4095,6 +4719,14 @@ def run_multi_model(
                 result.final_message = (
                     "Requested artifacts generated. Runtime correctness not established."
                 )
+
+        if reason := shared_state.get("blocked_creation"):
+            result.final_state = AgentState.BLOCKED
+            result.evidence.authorization_blocked = True
+            result.evidence.authorization_reason = reason
+            result.evidence.verification_status = "BLOCKED"
+            result.final_message = reason
+            filesystem_verified = False
 
         touched_files = sorted(
             {
@@ -4194,6 +4826,40 @@ def run_multi_model(
             for s in (plan.technology_stack if plan else [])
             if s.strip().lower() not in stdlib_and_static
         ]
+        actual_writes = sorted(
+            {
+                t.arguments.get("path", "")
+                for t in result.tool_history
+                if t.success
+                and t.tool_name in {"write_file", "edit_file", "move_path"}
+                and isinstance(t.arguments.get("path"), str)
+            }
+        )
+        failed_ops = [
+            {
+                "tool": t.tool_name,
+                "path": (t.arguments or {}).get("path") or (t.arguments or {}).get("command", ""),
+                "error": (t.error or "")[:200],
+            }
+            for t in result.tool_history
+            if not t.success
+        ][:12]
+        delivery_tracking = {
+            "required_artifacts": list(deliverables),
+            "authorized_artifacts": sorted(shared_state.get("authorized_artifacts") or ()),
+            "actual_successful_writes": actual_writes,
+            "failed_operations": failed_ops,
+            "candidate_rejection_reasons": cand_rejections,
+            "committed_changes": sorted(
+                set(result.evidence.files_created) | set(result.evidence.files_modified)
+            ),
+            "rolled_back_changes": rolled_back_files,
+            "missing_deliverables": list(missing_deliverables),
+            "final_on_disk_files": list(workspace_files_list),
+            "verification_findings": list(objective_defects or advisory_notes),
+            "upstream_failure_reason": "; ".join(upstream_causes) if upstream_causes else None,
+        }
+        result.evidence.requirement_evidence["delivery_tracking"] = delivery_tracking
         delivery_info = {
             "files": touched_files,
             "entry_point": entry_point,
@@ -4205,6 +4871,7 @@ def run_multi_model(
                 if (result.evidence.tests_passed or result.evidence.execution_status == "PASSED")
                 else "NOT PERFORMED"
             ),
+            "tracking": delivery_tracking,
         }
         merged_telemetry = budget.get_telemetry().model_dump()
         for sub_budget in [plan_budget, *extra_budgets]:

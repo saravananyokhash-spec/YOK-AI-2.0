@@ -701,10 +701,10 @@ def test_scenarios_bc_to_bt_failure_classification_isolation_and_cli_compat(
     assert agent_nc.last_execution_telemetry["validation_passed"] is True
     assert agent_nc.last_execution_telemetry["blocking_question_count"] == 1
 
-    # BQ-BT: CLI does not advertise production RequirementsAgent readiness
+    # BQ-BT: CLI does not advertise production RequirementsAgent as wired into diagnostic CLI
     from click.testing import CliRunner
 
     runner = CliRunner()
     status_out = runner.invoke(cli, ["orchestration", "status"])
     assert status_out.exit_code == 0
-    assert "Not implemented (diagnostic roles only)" in status_out.output
+    assert "RequirementsAgent standalone class not wired to diagnostic CLI" in status_out.output

@@ -545,23 +545,25 @@ class TestMultiAgentCliCommands:
     """Test CLI commands: yok agents list, status, inspect, and test."""
 
     def test_agents_list_command(self) -> None:
-        """Verify 'yok agents list' outputs registered and planned roles."""
+        """Verify 'yok agents list' outputs registered agents and reconciled roles."""
         runner = CliRunner()
         result = runner.invoke(cli, ["agents", "list"])
         assert result.exit_code == 0
         assert "YOK AI 2.0 Registered Specialized Agents" in result.output
         assert "diagnostic-tester" in result.output
-        assert "Planned Production Roles" in result.output
+        assert "Operational Multi-Model & Configured Production Roles" in result.output
         assert "requirements" in result.output
+        assert "NOT IMPLEMENTED (configured only)" in result.output
 
     def test_agents_status_command(self) -> None:
-        """Verify 'yok agents status' shows operational readiness."""
+        """Verify 'yok agents status' shows reconciled framework and role readiness."""
         runner = CliRunner()
         result = runner.invoke(cli, ["agents", "status"])
         assert result.exit_code == 0
-        assert "Agentic Software Factory Framework Status" in result.output
+        assert "Agentic Software Factory Framework & Multi-Model Status" in result.output
         assert "Implemented Agents Registered: 1" in result.output
-        assert "NOT IMPLEMENTED" in result.output
+        assert "NOT IMPLEMENTED (configured only)" in result.output
+        assert "cloud authorized" not in result.output.lower()
 
     def test_agents_inspect_command(self) -> None:
         """Verify 'yok agents inspect diagnostic-tester' displays details."""

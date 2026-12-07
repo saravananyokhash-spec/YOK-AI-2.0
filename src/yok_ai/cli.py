@@ -14,6 +14,11 @@ import click
 from pydantic import ValidationError
 
 from yok_ai import __version__
+from yok_ai.capabilities import (
+    RoleCapabilityStatus,
+    build_system_capability_report,
+    format_readiness_label,
+)
 from yok_ai.config import (
     AppConfig,
     YokConfig,
@@ -24,7 +29,6 @@ from yok_ai.config import (
     load_config,
     load_or_create_config,
     reset_config,
-    resolve_role_model,
     set_config_value,
     set_role_model,
 )
@@ -91,6 +95,47 @@ def _resolve_effective_ask_defaults() -> tuple[str | None, str | None]:
         return None, None
 
 
+def _probe_ollama_via_cli(
+    yok_cfg: YokConfig, base_url: str | None = None
+) -> tuple[bool, list[str], str | None, str]:
+    """Read-only probe using cli.OllamaClient so unit mocks intercept cleanly."""
+    from yok_ai.llm.exceptions import LLMConnectionError, LLMTimeoutError
+
+    ollama_url = (base_url or yok_cfg.models.ollama_url or "http://127.0.0.1:11434").strip()
+    installed_models: list[str] = []
+    connected = False
+    error: str | None = None
+    client = OllamaClient(base_url=ollama_url, timeout=2.0, max_retries=0)
+    try:
+        models_info = client.list_models()
+        installed_models = sorted(
+            {
+                (m.name or m.model or "").strip()
+                for m in (models_info or [])
+                if (m.name or m.model or "").strip()
+            }
+        )
+        connected = True
+    except (LLMConnectionError, LLMTimeoutError, Exception) as exc:
+        error = str(exc)
+    finally:
+        client.close()
+    return connected, installed_models, error, ollama_url
+
+
+def _availability_note(role_status: RoleCapabilityStatus, ollama_connected: bool) -> str:
+    """Format model availability string without fabricating connectivity."""
+    if role_status.is_cloud:
+        return "cloud target (unprobed)"
+    if not ollama_connected:
+        return "ollama offline"
+    if role_status.model_available is True:
+        return "model installed"
+    if role_status.model_available is False:
+        return "model MISSING"
+    return "not verified"
+
+
 @cli.command("info")
 @click.option(
     "--model",
@@ -123,12 +168,125 @@ def info(model: str | None, workspace: str | None) -> None:
         click.secho(f"Error: {exc}", fg="red", err=True)
         sys.exit(1)
 
+    yok_cfg = load_or_create_config()
+    cap_report = build_system_capability_report(yok_cfg, check_ollama=False)
+    impl_names = ", ".join(r.role for r in cap_report.roles if r.implemented and not r.is_cloud)
+    local_models = ", ".join(g.model for g in cap_report.local_model_groups)
+    cloud_global = "enabled" if cap_report.global_cloud_enabled else "disabled"
+
     click.echo(f"Application:         YOK AI v{__version__}")
+    click.echo(f"CLI Source:          {cap_report.cli_source_path}")
     click.echo(f"Model:               {config.model}")
     click.echo(f"Ollama Base URL:     {config.ollama_base_url}")
     click.echo(f"Workspace Directory: {config.workspace}")
     click.echo(f"Max Agent Steps:     {config.max_steps}")
     click.echo(f"Request Timeout:     {config.request_timeout}s")
+    click.echo(
+        f"Cloud Policy:        Local-only default (cloud prohibited without --cloud-review; "
+        f"global models.cloud.enabled={cloud_global})"
+    )
+    click.echo(
+        f"Local Role Models:   {cap_report.distinct_local_models_count} distinct "
+        f"({local_models or 'none'}) -> {impl_names or 'none'}"
+    )
+    click.echo(
+        "Special Roles:       qa=cloud-review gate only; "
+        "documentation=configured only (NOT IMPLEMENTED)"
+    )
+
+
+@cli.command("status")
+@click.option(
+    "--workspace",
+    "-w",
+    default=None,
+    type=click.Path(),
+    help="Workspace directory to inspect (default: current working directory).",
+)
+@click.option(
+    "--base-url",
+    default=None,
+    type=str,
+    help="Override Ollama base URL.",
+)
+def status(workspace: str | None, base_url: str | None) -> None:
+    """Display version, workspace, Ollama connectivity, role mappings, and agent status."""
+    yok_cfg = load_or_create_config()
+    ws_path = Path(workspace).resolve() if workspace else Path.cwd().resolve()
+    ws_state = "valid directory" if (ws_path.exists() and ws_path.is_dir()) else "missing/invalid"
+    ollama_connected, installed_models, ollama_error, ollama_url = _probe_ollama_via_cli(
+        yok_cfg, base_url=base_url
+    )
+
+    cap = build_system_capability_report(
+        yok_cfg,
+        local_only=True,
+        ollama_connected=ollama_connected,
+        installed_models=installed_models,
+        ollama_error=ollama_error,
+        ollama_url_override=ollama_url,
+    )
+
+    click.echo("=" * 72)
+    click.echo("YOK AI 2.0 Runtime Status")
+    click.echo("=" * 72)
+    click.echo(f"Version:             YOK AI v{__version__}")
+    click.echo(f"CLI Source:          {cap.cli_source_path}")
+    click.echo(f"Python Executable:   {sys.executable}")
+    click.echo(f"Workspace:           {ws_path} ({ws_state})")
+    click.echo(f"Ollama URL:          {ollama_url}")
+    if ollama_connected:
+        click.secho("Ollama Connectivity: Connected", fg="green")
+        models_summary = ", ".join(installed_models) if installed_models else "(none installed)"
+        click.echo(f"Local Models ({len(installed_models)}):    {models_summary}")
+    else:
+        click.secho(f"Ollama Connectivity: Unreachable ({ollama_error or 'offline'})", fg="yellow")
+        click.echo("Local Models:        Unavailable while Ollama is offline")
+    click.echo(
+        f"Cloud Policy:        Local-only default (cloud prohibited; "
+        f"global models.cloud.enabled={'true' if cap.global_cloud_enabled else 'false'})"
+    )
+
+    click.echo(
+        f"\nDistinct Local Models ({cap.distinct_local_models_count}) -> Role Assignments:"
+    )
+    for grp in cap.local_model_groups:
+        inst_note = (
+            "installed"
+            if grp.installed is True
+            else "MISSING"
+            if grp.installed is False
+            else "unverified"
+        )
+        roles_desc = ", ".join(
+            f"{r}{' (configured only)' if r in grp.configured_only_roles else ''}"
+            for r in grp.roles
+        )
+        click.echo(f"  * ollama/{grp.model:<20} [{inst_note}] -> {roles_desc}")
+
+    click.echo("\nRole Capabilities, Implementation & Runtime State (local-only policy):")
+    for r in cap.roles:
+        readiness = format_readiness_label(r)
+        flag_label = "enabled" if r.config_enabled else "disabled"
+        avail_label = _availability_note(r, ollama_connected)
+        click.echo(
+            f"  - {r.role:<17} model={r.provider}/{r.model:<20} "
+            f"[{readiness}; flag={flag_label}; {avail_label}; live={r.live_state}; "
+            f"active=none; {r.cloud_policy}; via={r.execution_mechanism}]"
+        )
+
+    reg_labels = ", ".join(
+        f"{a.agent_id} ({'registered' if a.registered_in_default_registry else 'standalone class'})"
+        for a in cap.registered_agents
+    )
+    click.echo("\nRegistered & Standalone BaseAgent Classes / Orchestration Capabilities:")
+    click.echo(f"  * BaseAgent Classes:     {reg_labels or 'none'} (active_runs=0 in CLI status)")
+    click.echo(
+        "  * Multi-Model Pipeline:  TaskPlanner, ReActAgent, CentralOrchestrator "
+        "(COHERENT / DISTRIBUTED), AST/JS/CSS/JSON static checks, syntax repair"
+    )
+    click.echo("  * Studio Integration:    Local API + ConPTY PowerShell terminal bridge")
+    click.echo("=" * 72)
 
 
 @cli.command("doctor")
@@ -258,7 +416,7 @@ def doctor(workspace: str | None, check_ollama: bool) -> None:
 
 
 def _list_local_models(base_url: str | None = None) -> None:
-    """Display locally installed Ollama models."""
+    """Display locally installed Ollama models and assigned specialized roles."""
     config_kwargs = {}
     if base_url is not None:
         config_kwargs["ollama_base_url"] = base_url
@@ -282,13 +440,39 @@ def _list_local_models(base_url: str | None = None) -> None:
         click.echo("No models found on Ollama server.")
         return
 
+    yok_cfg = load_or_create_config()
+    installed_names = [
+        (m.name or m.model or "").strip() for m in available if (m.name or m.model or "").strip()
+    ]
+    cap = build_system_capability_report(
+        yok_cfg,
+        local_only=True,
+        ollama_connected=True,
+        installed_models=installed_names,
+        ollama_url_override=config.ollama_base_url,
+    )
+    roles_by_model = {g.model: g for g in cap.local_model_groups}
+
     click.echo(f"Installed Ollama models ({config.ollama_base_url}):")
-    click.echo(f"{'NAME':<28} {'SIZE':<12} {'MODIFIED'}")
-    click.echo("-" * 65)
+    click.echo(f"{'NAME':<28} {'SIZE':<12} {'MODIFIED':<22} {'ASSIGNED ROLES'}")
+    click.echo("-" * 92)
     for m in available:
         size_str = format_size(m.size)
         mod_str = m.modified_at[:19] if m.modified_at else "Unknown"
-        click.echo(f"{m.name:<28} {size_str:<12} {mod_str}")
+        grp = roles_by_model.get(m.name)
+        if grp is None and m.name.endswith(":latest"):
+            grp = roles_by_model.get(m.name[: -len(":latest")])
+        if grp:
+            roles_str = ", ".join(
+                f"{r}{'*' if r in grp.configured_only_roles else ''}" for r in grp.roles
+            )
+        else:
+            roles_str = "(unassigned)"
+        click.echo(f"{m.name:<28} {size_str:<12} {mod_str:<22} {roles_str}")
+    click.echo(
+        f"\nDistinct local role models configured: {cap.distinct_local_models_count} "
+        "(* = configured only / not implemented). Effective policy: local-only (cloud prohibited)."
+    )
 
 
 @cli.group("models", invoke_without_command=True)
@@ -432,6 +616,33 @@ def models_status() -> None:
         click.echo(f"Active Model:    {cfg_model}")
     click.echo(f"API Key:         {openai_key_status} (OPENAI_API_KEY)")
     click.echo(f"SDK:             {openai_sdk}")
+    click.echo("-" * 65)
+    cap = build_system_capability_report(
+        yok_cfg,
+        local_only=True,
+        ollama_connected=(ollama_status == "ONLINE"),
+        installed_models=[],
+        ollama_url_override=base_url,
+        check_ollama=False,
+    )
+    click.echo(
+        "Effective Policy: Local-only default (cloud prohibited in Studio and CLI "
+        "without explicit --cloud-review / --mode hybrid)"
+    )
+    cloud_roles = [r for r in cap.roles if r.is_cloud]
+    if cloud_roles:
+        for cr in cloud_roles:
+            click.echo(
+                f"Cloud Role ({cr.role}): {cr.provider}/{cr.model} [{cr.cloud_policy}]"
+            )
+    else:
+        click.echo("Cloud Roles:     none configured")
+    click.echo(
+        "Local Role Mapping: "
+        + "; ".join(
+            f"{g.model} -> {', '.join(g.roles)}" for g in cap.local_model_groups
+        )
+    )
     click.echo("=" * 65)
 
 
@@ -545,87 +756,136 @@ def agents(ctx: click.Context) -> None:
 
 @agents.command("list")
 def agents_list() -> None:
-    """List all registered and planned agent roles."""
+    """List all registered BaseAgent classes and operational multi-model roles."""
     yok_cfg = load_or_create_config()
-    reg = AgentRegistry()
-    reg.register(DiagnosticTestAgent())
+    ollama_connected, installed_models, ollama_error, ollama_url = _probe_ollama_via_cli(
+        yok_cfg
+    )
+    cap = build_system_capability_report(
+        yok_cfg,
+        local_only=True,
+        ollama_connected=ollama_connected,
+        installed_models=installed_models,
+        ollama_error=ollama_error,
+        ollama_url_override=ollama_url,
+    )
 
-    click.echo("=" * 65)
+    click.echo("=" * 72)
     click.echo("YOK AI 2.0 Registered Specialized Agents")
-    click.echo("=" * 65)
-    click.echo(f"{'AGENT ID':<22} {'ROLE':<15} {'STATE':<12} {'ENABLED'}")
-    click.echo("-" * 65)
-    for aid in reg.list_agents():
-        agent = reg.get(aid)
+    click.echo("=" * 72)
+    click.echo(f"{'AGENT ID':<22} {'ROLE':<15} {'REGISTERED':<12} {'STATE':<13} {'ENABLED'}")
+    click.echo("-" * 72)
+    for agent in cap.registered_agents:
+        reg_str = "Yes" if agent.registered_in_default_registry else "Standalone"
         enabled_str = "Yes" if agent.enabled else "No"
         click.echo(
-            f"{agent.agent_id:<22} {agent.role:<15} {agent.state.value:<12} {enabled_str}"
+            f"{agent.agent_id:<22} {agent.role:<15} {reg_str:<12} "
+            f"{agent.state:<13} {enabled_str}"
         )
 
-    click.echo("\n" + "=" * 65)
-    click.echo("Planned Production Roles (Phase 3+ Implementation)")
-    click.echo("=" * 65)
-    for role in (
-        "requirements",
-        "architect",
-        "developer",
-        "qa",
-        "debugger",
-        "documentation",
-    ):
-        flag = getattr(yok_cfg.agents, role, False)
-        flag_str = "Enabled" if flag else "Disabled"
-        click.echo(f"  - {role:<15} [NOT IMPLEMENTED] (Config flag: {flag_str})")
-    click.echo("=" * 65)
+    click.echo("\n" + "=" * 72)
+    click.echo("Operational Multi-Model & Configured Production Roles (Local-Only Policy)")
+    click.echo("=" * 72)
+    for r in cap.roles:
+        readiness = format_readiness_label(r)
+        flag_str = "Enabled" if r.config_enabled else "Disabled"
+        avail_str = _availability_note(r, ollama_connected)
+        click.echo(
+            f"  - {r.role:<17} [{readiness}] "
+            f"(Flag: {flag_str}; Model: {r.provider}/{r.model} [{avail_str}]; "
+            f"Cloud: {r.cloud_policy}; Live: {r.live_state}; Via: {r.execution_mechanism})"
+        )
+    click.echo("=" * 72)
 
 
 @agents.command("status")
 def agents_status() -> None:
-    """Display operational readiness status of the multi-agent framework."""
+    """Display unified capability and readiness status of agents and pipeline roles."""
     yok_cfg = load_or_create_config()
-    reg = AgentRegistry()
-    diag = DiagnosticTestAgent()
-    reg.register(diag)
-
-    overview = reg.get_status_overview(yok_cfg.agents)
-
-    click.echo("=" * 65)
-    click.echo("Agentic Software Factory Framework Status")
-    click.echo("=" * 65)
-    click.echo(f"Implemented Agents Registered: {overview['registered_count']}")
-    for aid, info in overview["implemented_agents"].items():
-        click.echo(
-            f"  * {aid} [{info['role']}] - State: {info['state']}, "
-            f"Enabled: {info['enabled']}"
-        )
-
-    click.echo("\nProduction Roles Status:")
-    for role, rinfo in overview["production_roles_status"].items():
-        status_tag = "OPERATIONAL" if rinfo["operational"] else "NOT IMPLEMENTED"
-        resolved = resolve_role_model(role, yok_cfg)
-        auth_note = (
-            "cloud authorized"
-            if resolved.cloud_authorized
-            else "cloud DISABLED"
-        )
-        click.echo(
-            f"  - {role:<15}: {status_tag:<17} "
-            f"(Config flag: {rinfo['config_flag_enabled']}, "
-            f"Model: {resolved.provider}/{resolved.model} [{auth_note}])"
-        )
-    click.echo(
-        "\nNote: Configuration flags and model assignments do not make "
-        "unimplemented agents operational or verified."
+    ollama_connected, installed_models, ollama_error, ollama_url = _probe_ollama_via_cli(
+        yok_cfg
     )
-    click.echo("=" * 65)
+    cap = build_system_capability_report(
+        yok_cfg,
+        local_only=True,
+        ollama_connected=ollama_connected,
+        installed_models=installed_models,
+        ollama_error=ollama_error,
+        ollama_url_override=ollama_url,
+    )
+
+    click.echo("=" * 72)
+    click.echo("Agentic Software Factory Framework & Multi-Model Status")
+    click.echo("=" * 72)
+    registered_count = sum(1 for a in cap.registered_agents if a.registered_in_default_registry)
+    standalone_count = sum(1 for a in cap.registered_agents if not a.registered_in_default_registry)
+    click.echo(
+        f"Implemented Agents Registered: {registered_count} "
+        f"(+ {standalone_count} standalone BaseAgent class)"
+    )
+    for agent in cap.registered_agents:
+        reg_label = (
+            "registered" if agent.registered_in_default_registry else "standalone BaseAgent class"
+        )
+        click.echo(
+            f"  * {agent.agent_id} [{agent.role}] - {reg_label}, "
+            f"State: {agent.state}, Enabled: {agent.enabled}"
+        )
+
+    ollama_summary = (
+        f"Connected ({len(installed_models)} local models at {ollama_url})"
+        if ollama_connected
+        else f"Offline/Unreachable ({ollama_error or ollama_url})"
+    )
+    click.echo(f"\nLocal Runtime (Ollama): {ollama_summary}")
+    click.echo(
+        f"Cloud Policy:           Local-only default (cloud prohibited; "
+        f"global models.cloud.enabled={'true' if cap.global_cloud_enabled else 'false'})"
+    )
+
+    click.echo("\nMulti-Model & Configured Role Capabilities:")
+    for r in cap.roles:
+        readiness = format_readiness_label(r)
+        avail_str = _availability_note(r, ollama_connected)
+        click.echo(
+            f"  - {r.role:<17}: {readiness:<36} "
+            f"(Config flag: {r.config_enabled}, Model: {r.provider}/{r.model} "
+            f"[{avail_str}; {r.cloud_policy}], Live: {r.live_state}, "
+            f"Mechanism: {r.execution_mechanism})"
+        )
+
+    click.echo(
+        f"\nDistinct Local Models ({cap.distinct_local_models_count}) -> Role Sharing:"
+    )
+    for grp in cap.local_model_groups:
+        inst = (
+            "installed"
+            if grp.installed is True
+            else "MISSING"
+            if grp.installed is False
+            else "unverified"
+        )
+        click.echo(
+            f"  * {grp.provider}/{grp.model:<20} [{inst}] -> {', '.join(grp.roles)}"
+        )
+
+    click.echo(
+        "\nNote: Configuration flags alone never mark unimplemented roles operational. "
+        "Local-only CLI and Studio execution prohibit cloud inference; 'qa' is limited to "
+        "optional --cloud-review --share-file and 'documentation' is configured only."
+    )
+    click.echo("=" * 72)
 
 
 @agents.command("inspect")
 @click.argument("agent_id", type=str)
 def agents_inspect(agent_id: str) -> None:
     """Inspect configuration, capabilities, and permissions of an agent."""
+    from yok_ai.multi_agent.specialists.requirements import RequirementsAgent
+
     reg = AgentRegistry()
     reg.register(DiagnosticTestAgent())
+    reg.register(RequirementsAgent())
 
     aid = agent_id.strip().lower()
     if not reg.has_agent(aid):

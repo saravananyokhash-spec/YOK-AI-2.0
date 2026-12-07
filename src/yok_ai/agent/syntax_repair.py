@@ -14,31 +14,22 @@ import re
 logger = logging.getLogger("yok_ai.agent.syntax_repair")
 
 
-def attempt_deterministic_syntax_repair(
+def _attempt_single_syntax_repair(
     content: str, file_path: str = ""
-) -> tuple[bool, str, str | None]:
-    """Attempt conservative deterministic repair of common unambiguous syntax errors.
-
-    Guarantees:
-    - Never mutates already valid Python code.
-    - Repaired code MUST be strictly validated with ast.parse.
-    - Preserves intended program behavior and semantics.
-    - If repair is ambiguous or fails validation, returns (False, content, None).
-
-    Returns:
-        tuple of (repaired: bool, final_content: str, description: str | None)
-    """
+) -> tuple[bool, str, str | None, int]:
+    """Attempt one deterministic local syntax repair step; return (ok, text, desc, lineno)."""
     try:
         ast.parse(content, filename=file_path or "<string>")
-        return True, content, None
+        return True, content, None, 0
     except SyntaxError as exc:
         lineno = exc.lineno or 1
         lines = content.splitlines(keepends=True)
         if lineno > len(lines):
-            return False, content, None
+            return False, content, None, lineno
 
         idx = lineno - 1
         line = lines[idx]
+        msg_lower = (exc.msg or "").lower()
 
         # ------------------------------------------------------------------
         # Strategy 1: Nested unescaped quotes in function/exception calls
@@ -65,7 +56,7 @@ def attempt_deterministic_syntax_repair(
                         "delimiters to double quotes"
                     )
                     logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                    return True, cand, desc
+                    return True, cand, desc, lineno
                 except SyntaxError:
                     pass
 
@@ -79,7 +70,7 @@ def attempt_deterministic_syntax_repair(
                     f"Resolved nested quotes at line {lineno} using triple double quotes"
                 )
                 logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                return True, cand, desc
+                return True, cand, desc, lineno
             except SyntaxError:
                 pass
 
@@ -101,7 +92,7 @@ def attempt_deterministic_syntax_repair(
                         "delimiters to single quotes"
                     )
                     logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                    return True, cand, desc
+                    return True, cand, desc, lineno
                 except SyntaxError:
                     pass
 
@@ -123,7 +114,7 @@ def attempt_deterministic_syntax_repair(
                     ast.parse(cand, filename=file_path or "<string>")
                     desc = f"Resolved unescaped quotes in assignment at line {lineno}"
                     logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                    return True, cand, desc
+                    return True, cand, desc, lineno
                 except SyntaxError:
                     pass
 
@@ -143,7 +134,7 @@ def attempt_deterministic_syntax_repair(
                 ast.parse(cand, filename=file_path or "<string>")
                 desc = f"Appended missing colon to statement header at line {lineno}"
                 logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                return True, cand, desc
+                return True, cand, desc, lineno
             except SyntaxError:
                 pass
 
@@ -165,7 +156,7 @@ def attempt_deterministic_syntax_repair(
                     f"Closed {missing_count} unclosed parenthesis on line {lineno}"
                 )
                 logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                return True, cand, desc
+                return True, cand, desc, lineno
             except SyntaxError:
                 pass
 
@@ -184,7 +175,7 @@ def attempt_deterministic_syntax_repair(
                         ast.parse(cand, filename=file_path or "<string>")
                         desc = f"Closed unclosed string quote before ')' at line {lineno}"
                         logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                        return True, cand, desc
+                        return True, cand, desc, lineno
                     except SyntaxError:
                         pass
 
@@ -192,9 +183,10 @@ def attempt_deterministic_syntax_repair(
         # Strategy 6: Unterminated string literal from accidental physical newlines
         # Example: f"Invalid gender: {gender}.\nMust be male."
         # -> f"Invalid gender: {gender}.\\nMust be male."
-        # Handles 2 or more physical lines (e.g. 3-line multiline f-strings).
+        # Handles multiple physical lines and partial progress toward later syntax errors.
         # ------------------------------------------------------------------
-        for k in range(idx + 1, min(len(lines), idx + 10)):
+        partial_cand: tuple[str, str, int] | None = None
+        for k in range(idx + 1, min(len(lines), idx + 16)):
             # Variant A: Join with escaped newline sequence \n
             test_lines = list(lines)
             parts = [lines[idx].rstrip("\r\n")]
@@ -204,22 +196,27 @@ def attempt_deterministic_syntax_repair(
             test_lines[idx] = "\\n".join(parts)
             del test_lines[idx + 1 : k + 1]
             cand = "".join(test_lines)
+            if k == idx + 1:
+                desc = (
+                    f"Converted unintended physical newline in string literal at "
+                    f"line {lineno} into an escaped newline sequence"
+                )
+            else:
+                desc = (
+                    f"Converted unintended physical newlines across lines {lineno}-{k+1} "
+                    f"into escaped newline sequences"
+                )
             try:
                 ast.parse(cand, filename=file_path or "<string>")
-                if k == idx + 1:
-                    desc = (
-                        f"Converted unintended physical newline in string literal at "
-                        f"line {lineno} into an escaped newline sequence"
-                    )
-                else:
-                    desc = (
-                        f"Converted unintended physical newlines across lines {lineno}-{k+1} "
-                        f"into escaped newline sequences"
-                    )
                 logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                return True, cand, desc
-            except SyntaxError:
-                pass
+                return True, cand, desc, lineno
+            except SyntaxError as next_exc:
+                if (
+                    partial_cand is None
+                    and ("unterminated string" in msg_lower or "eol" in msg_lower)
+                    and (next_exc.lineno or 0) > lineno
+                ):
+                    partial_cand = (cand, desc, lineno)
 
             # Variant B: Join with space
             test_lines = list(lines)
@@ -234,9 +231,44 @@ def attempt_deterministic_syntax_repair(
                 ast.parse(cand, filename=file_path or "<string>")
                 desc = f"Joined line-broken string literal across lines {lineno}-{k+1}"
                 logger.info("[SYNTAX REPAIR] %s for %s", desc, file_path)
-                return True, cand, desc
+                return True, cand, desc, lineno
             except SyntaxError:
                 pass
 
+        if partial_cand is not None:
+            return False, partial_cand[0], partial_cand[1], partial_cand[2]
+
         # No conservative deterministic repair found; fail safely without mutation
-        return False, content, None
+        return False, content, None, lineno
+
+
+def attempt_deterministic_syntax_repair(
+    content: str, file_path: str = ""
+) -> tuple[bool, str, str | None]:
+    """Attempt conservative deterministic repair of common unambiguous syntax errors.
+
+    Guarantees:
+    - Never mutates already valid Python code.
+    - Repaired code MUST be strictly validated with ast.parse.
+    - Preserves intended program behavior and semantics.
+    - If repair is ambiguous or fails validation, returns (False, content, None).
+    """
+    try:
+        ast.parse(content, filename=file_path or "<string>")
+        return True, content, None
+    except SyntaxError:
+        pass
+    current = content
+    descriptions: list[str] = []
+    for _ in range(3):
+        solved, next_text, desc, _lineno = _attempt_single_syntax_repair(current, file_path)
+        if solved:
+            if desc:
+                descriptions.append(desc)
+            return True, next_text, ("; ".join(descriptions) if descriptions else desc)
+        if next_text != current and desc:
+            descriptions.append(desc)
+            current = next_text
+            continue
+        break
+    return False, content, None

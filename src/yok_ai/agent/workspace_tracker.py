@@ -4,6 +4,7 @@ Tracks accurate file lifecycle, mutation history, validation outcomes,
 and existence states across all agent tool operations.
 """
 
+import os
 import posixpath
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -45,21 +46,29 @@ class WorkspaceTracker:
         """Record files that already exist before agent runs as user-owned."""
         if not self.workspace.exists():
             return
-        for p in self.workspace.rglob("*"):
-            if not any(part.startswith((".", "__")) for part in p.parts):
-                try:
-                    rel = p.relative_to(self.workspace).as_posix()
-                    self._initial_user_files.add(rel)
-                    self.files[rel] = TargetFileState(
-                        path=rel,
-                        exists=True,
-                        is_directory=p.is_dir(),
-                        ownership_or_constraints="user",
-                        last_write_committed=True,
-                        last_known_hash=self._hash_path(p) if p.is_file() else None,
-                    )
-                except ValueError:
-                    pass
+        from yok_ai.tools.mvp import IGNORED
+
+        for directory, dirs, files in os.walk(self.workspace, followlinks=False):
+            parent = Path(directory)
+            dirs[:] = [
+                name for name in dirs
+                if not name.startswith((".", "__")) and name.casefold() not in IGNORED
+                and not (parent / name).is_symlink() and not (parent / name).is_junction()
+            ]
+            for name in dirs + files:
+                p = parent / name
+                if name.startswith((".", "__")) or p.is_symlink():
+                    continue
+                rel = p.relative_to(self.workspace).as_posix()
+                self._initial_user_files.add(rel)
+                self.files[rel] = TargetFileState(
+                    path=rel,
+                    exists=True,
+                    is_directory=p.is_dir(),
+                    ownership_or_constraints="user",
+                    last_write_committed=True,
+                    last_known_hash=self._hash_path(p) if p.is_file() else None,
+                )
 
     @staticmethod
     def _hash_path(path: Path) -> str | None:

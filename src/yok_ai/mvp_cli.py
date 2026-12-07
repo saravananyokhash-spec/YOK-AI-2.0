@@ -10,7 +10,9 @@ from click.core import ParameterSource
 
 from yok_ai.agent.controller import extract_task_requirements
 from yok_ai.agent.multi_model import (
+    SOURCE_EXTENSIONS,
     is_existing_enhancement_task,
+    is_greenfield_generation_task,
     normalize_workspace_rel_path,
     resolve_repair_targets,
     run_multi_model,
@@ -117,10 +119,19 @@ def run_command(
         explicit_files = {
             normalize_workspace_rel_path(f) for f in extract_task_requirements(task)["files"]
         }
-        if original_files and (
+        explicit_new_files = {
+            f
+            for f in explicit_files
+            if Path(f).suffix.lower() in SOURCE_EXTENSIONS
+            and (original_files is None or f not in original_files)
+        }
+        greenfield = (
+            original_files is not None
+            and is_greenfield_generation_task(task, original_files, explicit_new_files)
+        )
+        if original_files and not greenfield and (
             re.search(
-                r"\b(?:fix|repair|debug|diagnos\w*|traceback|[a-z_]*error|[a-z_]*exception|"
-                r"crash\w*|fail\w*)\b",
+                r"\b(?:fix|repair|debug|diagnos\w*|traceback)\b",
                 task,
                 re.I,
             )

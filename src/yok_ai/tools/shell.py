@@ -17,6 +17,12 @@ from typing import Any
 import click
 
 from yok_ai.tools.base import BaseTool, CommandAuthorizer, ToolContext, ToolResult
+from yok_ai.tools.command_utils import (
+    resolve_python_executable,
+)
+from yok_ai.tools.command_utils import (
+    terminate_process_tree as _terminate_process_tree,
+)
 from yok_ai.tools.sandbox import WorkspaceSecurityError, validate_workspace_path
 
 logger = logging.getLogger("yok_ai.tools.shell")
@@ -562,37 +568,6 @@ class SafeTestCommandAuthorizer:
         return True
 
 
-def _terminate_process_tree(pid: int) -> None:
-    """Terminate a process and all child processes it spawned on Windows.
-
-    Uses Windows taskkill /F /T /PID to tear down the entire process subtree.
-
-    Documented Limitations of Process-Tree Termination:
-    1. If a descendant process detached itself via CREATE_NEW_PROCESS_GROUP,
-       DETACHED_PROCESS, or Windows Job Breakaway flags, process hierarchy tracking
-       by taskkill may fail to associate the detached child.
-    2. In extremely high-churn systems, if a PID is recycled immediately before taskkill
-       executes, an unrelated newly spawned process could receive the termination signal.
-    3. If a child process is elevated via UAC with higher integrity than the agent,
-       standard user privileges are insufficient to terminate it.
-    """
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                check=False,
-                timeout=5.0,
-            )
-        except Exception as exc:
-            logger.warning("Failed to taskkill process tree for PID %d: %s", pid, exc)
-    with contextlib.suppress(Exception):
-        import os
-        import signal
-
-        os.kill(pid, signal.SIGTERM)
-
-
 class RunShellCommandTool(BaseTool):
     """Tool to execute shell commands inside the workspace directory.
 
@@ -928,8 +903,21 @@ class RunShellCommandTool(BaseTool):
             sub_env = {str(k): str(v) for k, v in custom_env.items()}
         else:
             sub_env = os.environ.copy()
+            py_exe = resolve_python_executable(context.workspace)
+            if py_exe:
+                py_dir = str(Path(py_exe).parent)
+                cur_path = sub_env.get("PATH", "")
+                if py_dir and py_dir not in cur_path.split(os.pathsep):
+                    sub_env["PATH"] = f"{py_dir}{os.pathsep}{cur_path}" if cur_path else py_dir
+                py_parent = Path(py_exe).parent
+                if py_parent.name.lower() in {"scripts", "bin"} and (
+                    py_parent.parent / "pyvenv.cfg"
+                ).is_file():
+                    sub_env.setdefault("VIRTUAL_ENV", str(py_parent.parent))
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
         sub_env["PYTHONUNBUFFERED"] = "1"
+        sub_env["PYTHONUTF8"] = "1"
+        sub_env["PYTHONIOENCODING"] = "utf-8:replace"
 
         if execution_mode == "interactive":
             is_tty = bool(sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
@@ -1023,11 +1011,27 @@ class RunShellCommandTool(BaseTool):
                 encoding="utf-8",
                 errors="replace",
             )
+        except FileNotFoundError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Executable not found for command '{cmd_str}': {exc}",
+                metadata={
+                    "command": cmd_str,
+                    "authorized": True,
+                    "failure_category": "executable_not_found",
+                    "cwd": str(effective_cwd),
+                },
+            )
         except Exception as exc:
             return ToolResult(
                 success=False,
                 error=f"Failed to start subprocess for command '{cmd_str}': {exc}",
-                metadata={"command": cmd_str, "authorized": True},
+                metadata={
+                    "command": cmd_str,
+                    "authorized": True,
+                    "failure_category": "process_startup_failed",
+                    "cwd": str(effective_cwd),
+                },
             )
 
         try:
@@ -1040,16 +1044,28 @@ class RunShellCommandTool(BaseTool):
             _terminate_process_tree(process.pid)
             with contextlib.suppress(Exception):
                 process.kill()
-            # Drain remaining output and close pipes cleanly
-            stdout, stderr = process.communicate()
+            # Drain remaining output safely without risking an unbounded wait
+            try:
+                stdout, stderr = process.communicate(timeout=3.0)
+            except Exception:
+                stdout, stderr = "", ""
+                with contextlib.suppress(Exception):
+                    if process.stdout:
+                        process.stdout.close()
+                with contextlib.suppress(Exception):
+                    if process.stderr:
+                        process.stderr.close()
             return ToolResult(
                 success=False,
                 error=f"Command timed out after {timeout} seconds: '{cmd_str}'",
                 metadata={
                     "timeout": timeout,
                     "command": cmd_str,
+                    "exit_code": 124,
                     "timed_out": True,
                     "authorized": True,
+                    "failure_category": "timeout",
+                    "cwd": str(effective_cwd),
                 },
             )
         except Exception as exc:
@@ -1057,7 +1073,12 @@ class RunShellCommandTool(BaseTool):
             return ToolResult(
                 success=False,
                 error=f"Subprocess execution error for '{cmd_str}': {exc}",
-                metadata={"command": cmd_str, "authorized": True},
+                metadata={
+                    "command": cmd_str,
+                    "authorized": True,
+                    "failure_category": "process_startup_failed",
+                    "cwd": str(effective_cwd),
+                },
             )
 
         exit_code = process.returncode
@@ -1185,13 +1206,21 @@ class RunShellCommandTool(BaseTool):
             else:
                 err_msg = f"Command '{cmd_str}' exited with non-zero status code {exit_code}."
 
+        failure_category = "success" if exit_code == 0 else "nonzero_exit"
+        if exit_code == 9009 or (
+            exit_code != 0
+            and "is not recognized as an internal or external command" in stderr
+        ):
+            failure_category = "executable_not_found"
         return ToolResult(
             success=(exit_code == 0),
             output=full_output,
             error=err_msg,
             metadata={
                 "exit_code": exit_code,
+                "failure_category": failure_category,
                 "command": cmd_str,
+                "cwd": str(effective_cwd),
                 "execution_mode": execution_mode,
                 "stdin": stdin_str,
                 "stdin_supplied": stdin_str is not None,

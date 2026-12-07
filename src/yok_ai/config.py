@@ -817,7 +817,8 @@ class RoleModelResolution(BaseModel):
     """Deterministic resolved provider/model assignment for a production role.
 
     Cloud authorization remains governed exclusively by models.cloud.enabled
-    and ModelRouter; cloud_authorized=True is informational, never an override.
+    and ModelRouter; cloud_authorized=True is informational only for cloud
+    providers and never overrides per-run local-only restrictions.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -898,7 +899,7 @@ def resolve_role_model(
             source = "default"
 
     cloud_required = provider in ("openai", "gemini")
-    cloud_authorized = bool(config.models.cloud.enabled) if cloud_required else True
+    cloud_authorized = bool(config.models.cloud.enabled) if cloud_required else False
     return RoleModelResolution(
         role=clean_role,
         provider=provider,

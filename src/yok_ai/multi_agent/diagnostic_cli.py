@@ -185,63 +185,113 @@ def orchestration_group(ctx: click.Context) -> None:
         click.echo(ctx.get_help())
 
 
-def _check_ollama_readiness(reg: object) -> str:
-    """Check local Ollama service reachability and configured model presence."""
+def _probe_ollama_readiness(reg: object) -> tuple[str, bool, list[str], str | None]:
+    """Check local Ollama service reachability and return installed model names."""
     try:
         ollama_prov = reg.get(LOCAL_PROVIDER)  # type: ignore[attr-defined]
     except Exception:
-        return "UNKNOWN (provider not registered)"
+        return "UNKNOWN (provider not registered)", False, [], "provider not registered"
 
     try:
         models = ollama_prov.list_models()
     except LLMTimeoutError:
-        return "TIMED OUT (service did not respond in time)"
+        return "TIMED OUT (service did not respond in time)", False, [], "timed out"
     except LLMConnectionError:
-        return "UNREACHABLE (service offline or refused connection)"
+        return "UNREACHABLE (service offline or refused connection)", False, [], "unreachable"
     except Exception as exc:
         msg = str(exc).lower()
         if "timed out" in msg or "timeout" in msg:
-            return "TIMED OUT (readiness check timed out)"
+            return "TIMED OUT (readiness check timed out)", False, [], "timed out"
         if "connect" in msg or "refused" in msg:
-            return "UNREACHABLE (service offline)"
-        return f"UNKNOWN ({sanitize_secret(str(exc))[:80]})"
+            return "UNREACHABLE (service offline)", False, [], "unreachable"
+        return (
+            f"UNKNOWN ({sanitize_secret(str(exc))[:80]})",
+            False,
+            [],
+            sanitize_secret(str(exc))[:80],
+        )
 
-    installed_names = {
-        getattr(m, "name", "") if not isinstance(m, dict) else m.get("name", "")
-        for m in (models or [])
-    }
+    installed_names = sorted(
+        {
+            (getattr(m, "name", "") if not isinstance(m, dict) else m.get("name", "")).strip()
+            for m in (models or [])
+            if (getattr(m, "name", "") if not isinstance(m, dict) else m.get("name", "")).strip()
+        }
+    )
     if LOCAL_MODEL in installed_names or any(
         n.split(":")[0] == LOCAL_MODEL.split(":")[0] and n == LOCAL_MODEL for n in installed_names
     ):
-        return f"AVAILABLE (service reachable, {LOCAL_MODEL} installed)"
-    return f"MODEL MISSING (service reachable, {LOCAL_MODEL} not found)"
+        return (
+            f"AVAILABLE (service reachable, {LOCAL_MODEL} installed)",
+            True,
+            installed_names,
+            None,
+        )
+    return (
+        f"MODEL MISSING (service reachable, {LOCAL_MODEL} not found)",
+        True,
+        installed_names,
+        None,
+    )
+
+
+def _check_ollama_readiness(reg: object) -> str:
+    """Check local Ollama service reachability and configured model presence."""
+    status_text, _, _, _ = _probe_ollama_readiness(reg)
+    return status_text
 
 
 @orchestration_group.command("status")
 def orchestration_status() -> None:
     """Display multi-agent orchestration readiness without invoking paid models."""
+    from yok_ai.capabilities import build_system_capability_report, format_readiness_label
+
     cfg = load_or_create_config()
     reg = create_default_registry(config=cfg)
 
-    local_state = _check_ollama_readiness(reg)
+    local_state, ollama_connected, installed_names, ollama_error = _probe_ollama_readiness(reg)
     cloud_enabled = bool(cfg.models.cloud.enabled)
     cloud_max_req = int(cfg.models.cloud.max_requests_per_run)
     effective_diag_cloud = min(DIAGNOSTIC_MAX_CLOUD_REQUESTS, cloud_max_req)
+    cap = build_system_capability_report(
+        cfg,
+        local_only=True,
+        ollama_connected=ollama_connected,
+        installed_models=installed_names,
+        ollama_error=ollama_error,
+    )
+    impl_roles = ", ".join(r.role for r in cap.roles if r.implemented and not r.is_cloud)
 
-    click.echo("=" * 68)
+    click.echo("=" * 72)
     click.secho("YOK AI 2.0 — Orchestration Infrastructure Status", fg="cyan", bold=True)
-    click.echo("=" * 68)
+    click.echo("=" * 72)
     click.echo("  Orchestrator Available:      Yes (CentralOrchestrator / AgentDispatcher)")
     click.echo("  Supported Scenarios:         collaboration, calculator")
     click.echo(f"  Local Provider ({LOCAL_PROVIDER}):     {local_state}")
     click.echo(f"  Local Runtime Model:         {LOCAL_MODEL}")
-    click.echo(f"  Cloud Authorization:         {'ENABLED' if cloud_enabled else 'DISABLED'}")
+    click.echo(f"  Global Cloud Config:         {'ENABLED' if cloud_enabled else 'DISABLED'}")
+    click.echo(
+        "  Effective Default Policy:    LOCAL-ONLY (cloud prohibited unless --mode hybrid "
+        "or --cloud-review)"
+    )
     click.echo(f"  Hybrid Cloud Target:         {HYBRID_CLOUD_PROVIDER} / {HYBRID_CLOUD_MODEL}")
     click.echo(f"  Configured Global Cloud Lim: {cloud_max_req}")
     click.echo(f"  Effective Diagnostic Limit:  {effective_diag_cloud}")
     click.echo("  Checkpoint Infrastructure:   AtomicCheckpointStore (schema 1.0.0)")
-    click.echo("  Production Specialists:      Not implemented (diagnostic roles only)")
-    click.echo("=" * 68)
+    click.echo(
+        "  Diagnostic CLI Specialists:  Diagnostic workflows use diagnostic agents only; "
+        "RequirementsAgent standalone class not wired to diagnostic CLI"
+    )
+    click.echo(
+        f"  Multi-Model Pipeline Roles:  {impl_roles or 'none'} "
+        f"({cap.distinct_local_models_count} distinct local models)"
+    )
+    for r in cap.roles:
+        click.echo(
+            f"    * {r.role:<17}: {format_readiness_label(r)} "
+            f"[{r.provider}/{r.model}; {r.cloud_policy}]"
+        )
+    click.echo("=" * 72)
 
 
 @orchestration_group.command("test")

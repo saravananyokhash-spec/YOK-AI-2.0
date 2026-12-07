@@ -1040,10 +1040,17 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
 
     # 7. Tests
     tests_req: list[str] = []
+    affirmative_reqs = re.sub(
+        r"\b(?:do\s+not|don't|never|without)\b[^.;\n]*",
+        " ",
+        task,
+        flags=re.IGNORECASE,
+    )
     prohibits_tests = bool(
         re.search(
-            r"\b(?:do\s+not\s+(?:create|write)\s+(?:any\s+files|test\s+files|tests?)|"
-            r"no\s+test\s+files?|without\s+(?:generating\s+)?test\s+files?)\b",
+            r"\b(?:do\s+not|don't|never|without)\b[^.;\n]{0,80}\b"
+            r"(?:create|write|generate)\s+(?:any\s+files|test\s+files|application\s+tests?|tests?)|"
+            r"\b(?:no\s+test\s+files?|without\s+(?:generating\s+)?test\s+files?)\b",
             task,
             re.IGNORECASE,
         )
@@ -1054,14 +1061,14 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
         has_test_file = any(
             f.startswith("test_") or f.endswith("_test.py") for f in requirements["files"]
         )
-        if re.search(r"\b(?:discoverable\s+)?pytest\b", task, re.IGNORECASE):
+        if re.search(r"\b(?:discoverable\s+)?pytest\b", affirmative_reqs, re.IGNORECASE):
             tests_req.append("Discoverable pytest tests")
-        elif re.search(r"\bunit\s+tests?\b", task, re.IGNORECASE):
+        elif re.search(r"\bunit\s+tests?\b", affirmative_reqs, re.IGNORECASE):
             tests_req.append("Unit tests")
         elif re.search(
-            r"\b(?<!do\snot\s)(?<!never\s)(?:write|create|implement|run)\s+(?:at\s+least\s+\d+\s+)?"
+            r"\b(?:write|create|implement|run)\s+(?:at\s+least\s+\d+\s+)?"
             r"(?:meaningful\s+)?tests?\b",
-            task,
+            affirmative_reqs,
             re.IGNORECASE,
         ):
             tests_req.append("Automated tests")
@@ -1072,17 +1079,17 @@ def extract_task_requirements(task: str) -> dict[str, list[str]]:
     # 8. Minimum test count
     from yok_ai.agent.preservation import extract_min_test_count
 
-    requirements["min_test_count"] = extract_min_test_count(task)
+    requirements["min_test_count"] = extract_min_test_count(affirmative_reqs)
 
     # 9. Execution requirement
     run_file_match = re.search(
         r"\b(?:run|execute)\s+(?:python\s+)?([a-zA-Z0-9_\-\\/]+\.py)\b",
-        task,
+        affirmative_reqs,
         re.IGNORECASE,
     )
     run_prog_match = re.search(
         r"\b(?:run|execute)\s+(?:it|the\s+(?:script|program|main|app|application|file))\b",
-        task,
+        affirmative_reqs,
         re.IGNORECASE,
     )
     requires_exec = False
@@ -2669,14 +2676,39 @@ class ReActAgent:
                 and not response.has_tool_calls
                 and response.content.strip()
             ):
+                resp_txt = response.content.strip()
+                has_write_success = any(
+                    r.success and r.tool_name in {"write_file", "edit_file", "create_directory"}
+                    for r in result.tool_history
+                )
+                claims_file_creation = bool(
+                    not has_write_success
+                    and re.search(
+                        r"\b(?:i\s+(?:have\s+)?(?:created|generated|wrote|modified|updated)|"
+                        r"successfully\s+(?:created|generated|written|updated))\b"
+                        r"[^.\n]{0,80}\.(?:py|html|htm|css|js|mjs|ts|json)\b",
+                        resp_txt,
+                        re.I,
+                    )
+                )
+                if claims_file_creation:
+                    result.final_state = AgentState.FAILED
+                    result.evidence.verification_status = "VERIFICATION_INCOMPLETE"
+                    result.final_message = (
+                        "Unsupported completion claim: response claimed file creation or "
+                        "modification during read-only analysis with zero successful writes."
+                    )
+                    self.context.add_assistant_message(content=response.content)
+                    self._notify_observer(AgentState.FAILED, {"result": result})
+                    return result
                 inspected = any(
                     r.success and r.tool_name in {"read_file", "search_source"}
                     for r in result.tool_history
                 )
-                if inspected:
+                if inspected or not self.registry.analysis_paths:
                     result.final_state = AgentState.COMPLETED
                     result.evidence.verification_status = "VERIFIED"
-                    result.final_message = response.content.strip()
+                    result.final_message = resp_txt
                     return result
                 self.context.add_user_message("Inspect relevant source before answering.")
                 continue
@@ -2856,6 +2888,18 @@ class ReActAgent:
                         if rel_path:
                             target_file = (self.workspace / rel_path).resolve()
                             if t_name in ("edit_file", "read_file") and not target_file.is_file():
+                                denied_key = posixpath.normpath(rel_path.replace("\\", "/"))
+                                if auth_denial_by_path.get(denied_key):
+                                    result.final_state = AgentState.BLOCKED
+                                    result.evidence.authorization_blocked = True
+                                    result.evidence.verification_status = "BLOCKED"
+                                    result.final_message = (
+                                        f"Cannot inspect {rel_path!r}: creation was denied "
+                                        "and the file does not exist."
+                                    )
+                                    result.evidence.authorization_reason = result.final_message
+                                    self._notify_observer(AgentState.BLOCKED, {"result": result})
+                                    return result
                                 regression_detected = True
                                 last_diag = (
                                     workspace_tracker.get_last_syntax_diagnostic(rel_path) or ""
@@ -2947,8 +2991,21 @@ class ReActAgent:
                                         f"tool '{t_name}' repeated previously rejected "
                                         "invalid code."
                                     )
-                                    skip_remaining = True
-                                    skip_reason = f"exceeded repair budget on '{rel_path}'."
+                                    for _prev_msg in self.context.messages:
+                                        _prev_calls = getattr(_prev_msg, "tool_calls", None) or ()
+                                        for _prev_tc in _prev_calls:
+                                            _prev_fn = getattr(_prev_tc, "function", None)
+                                            _prev_args = getattr(_prev_fn, "arguments", None)
+                                            if (
+                                                isinstance(_prev_args, dict)
+                                                and _prev_args.get("path") == rel_path
+                                                and "content" in _prev_args
+                                                and len(str(_prev_args["content"])) > 80
+                                            ):
+                                                _prev_args["content"] = (
+                                                    f"<omitted repeated invalid {rel_path} "
+                                                    "candidate; emit fixed code>"
+                                                )
 
                             if (
                                 not regression_detected
@@ -3772,149 +3829,193 @@ class ReActAgent:
                             else:
                                 result.evidence.tests_passed = False
                                 result.evidence.test_output_summary = output_str[:1500]
-                                last_failing_exit_code = exit_code
-
-                                if exit_code == 5 or "collected 0 items" in output_lower:
-                                    result.evidence.test_status = "ZERO_TESTS_COLLECTED"
-                                elif (
-                                    exit_code == 2
-                                    or "error collecting" in output_lower
-                                    or "collection error" in output_lower
-                                ):
-                                    result.evidence.test_status = "TEST_COLLECTION_ERROR"
+                                fail_cat = str(tool_res.metadata.get("failure_category") or "")
+                                if exit_code is None or fail_cat in {
+                                    "invalid_arguments",
+                                    "unsupported_command",
+                                    "executable_not_found",
+                                    "process_startup_failed",
+                                    "workspace_violation",
+                                    "invalid_working_directory",
+                                    "timeout",
+                                }:
+                                    reason_txt = tool_res.error or output_str or "Command failed."
+                                    result.evidence.test_status = (
+                                        "EXECUTION_ENVIRONMENT_ERROR"
+                                        if fail_cat
+                                        in {"executable_not_found", "process_startup_failed"}
+                                        else "TESTS_FAILED"
+                                    )
+                                    last_diagnostic = (
+                                        f"Test command failed ({fail_cat or 'startup_error'}): "
+                                        f"{reason_txt[:300]}"
+                                    )
+                                    pending_recovery_prompt = (
+                                        "Command Execution Diagnostic:\n"
+                                        f"- Command: {cmd_val}\n"
+                                        f"- Category: {fail_cat or 'execution_error'}\n"
+                                        f"- Exit Code: {exit_code}\n"
+                                        f"- Error: {reason_txt}\n"
+                                        "- Action Required: Use a valid supported verification "
+                                        "command with valid workspace paths/arguments (do NOT "
+                                        "rewrite source files for environment/argument errors)."
+                                    )
+                                    skip_remaining = True
+                                    skip_reason = (
+                                        f"test command failed ({fail_cat or 'execution_error'})."
+                                    )
                                 else:
-                                    result.evidence.test_status = "TESTS_FAILED"
+                                    last_failing_exit_code = exit_code
 
-                                # Actionable diagnostic extraction (Requirement 2 & Section C)
-                                actionable = extract_actionable_test_diagnostic(
-                                    result.evidence.test_output_summary,
-                                    exit_code or 0,
-                                    workspace=self.workspace,
-                                )
-                                last_diagnostic = (
-                                    actionable["action_instruction"]
-                                    or f"Pytest failed with exit code {exit_code}."
-                                )
-                                aff_file = actionable["affected_file"] or "test/source file"
+                                    if exit_code == 5 or "collected 0 items" in output_lower:
+                                        result.evidence.test_status = "ZERO_TESTS_COLLECTED"
+                                    elif (
+                                        exit_code == 2
+                                        or "error collecting" in output_lower
+                                        or "collection error" in output_lower
+                                    ):
+                                        result.evidence.test_status = "TEST_COLLECTION_ERROR"
+                                    else:
+                                        result.evidence.test_status = "TESTS_FAILED"
 
-                                diag_block = ""
-                                try:
-                                    from yok_ai.agent.diagnosis import diagnose_test_failure
-
-                                    test_text = ""
-                                    prod_text = ""
-                                    test_files = list(self.workspace.glob("test_*.py")) + list(
-                                        self.workspace.glob("*_test.py")
-                                    )
-                                    prod_files = [
-                                        p
-                                        for p in self.workspace.glob("*.py")
-                                        if p not in test_files
-                                    ]
-                                    if test_files:
-                                        test_text = test_files[0].read_text(
-                                            encoding="utf-8-sig", errors="replace"
-                                        )
-                                    if prod_files:
-                                        prod_text = prod_files[0].read_text(
-                                            encoding="utf-8-sig", errors="replace"
-                                        )
-
-                                    diag_res = diagnose_test_failure(
+                                    # Actionable diagnostic extraction (Requirement 2 & Section C)
+                                    actionable = extract_actionable_test_diagnostic(
                                         result.evidence.test_output_summary,
-                                        test_text,
-                                        prod_text,
-                                        cleaned_task,
+                                        exit_code or 0,
+                                        workspace=self.workspace,
                                     )
-                                    if diag_res.get("likely_fault") == "test":
-                                        diag_block = (
-                                            f"\nSpecification-Aware Diagnosis (CRITICAL):\n"
-                                            f"- Fault Location: TEST FILE (not production code)\n"
-                                            f"- Issue: {diag_res['diagnosis_summary']}\n"
-                                            f"- Required Action: {diag_res['recommended_action']}\n"
-                                            "- WARNING: Do NOT modify production code! "
-                                            "It implements correctly.\n"
+                                    last_diagnostic = (
+                                        actionable["action_instruction"]
+                                        or f"Pytest failed with exit code {exit_code}."
+                                    )
+                                    aff_file = actionable["affected_file"] or "test/source file"
+
+                                    diag_block = ""
+                                    try:
+                                        from yok_ai.agent.diagnosis import diagnose_test_failure
+
+                                        test_text = ""
+                                        prod_text = ""
+                                        test_files = list(self.workspace.glob("test_*.py")) + list(
+                                            self.workspace.glob("*_test.py")
                                         )
-                                    elif diag_res.get("likely_fault") == "production":
-                                        diag_block = (
-                                            f"\nSpecification-Aware Diagnosis:\n"
-                                            f"- Fault Location: PRODUCTION CODE\n"
-                                            f"- Issue: {diag_res['diagnosis_summary']}\n"
-                                            f"- Required Action: {diag_res['recommended_action']}\n"
-                                            "- WARNING: Do NOT change test assertions to match "
-                                            "incorrect code. Fix the production implementation.\n"
+                                        prod_files = [
+                                            p
+                                            for p in self.workspace.glob("*.py")
+                                            if p not in test_files
+                                        ]
+                                        if test_files:
+                                            test_text = test_files[0].read_text(
+                                                encoding="utf-8-sig", errors="replace"
+                                            )
+                                        if prod_files:
+                                            prod_text = prod_files[0].read_text(
+                                                encoding="utf-8-sig", errors="replace"
+                                            )
+
+                                        diag_res = diagnose_test_failure(
+                                            result.evidence.test_output_summary,
+                                            test_text,
+                                            prod_text,
+                                            cleaned_task,
                                         )
-                                except Exception as exc:
-                                    logger.warning("Test diagnosis failed: %s", exc)
+                                        if diag_res.get("likely_fault") == "test":
+                                            sum_txt = diag_res["diagnosis_summary"]
+                                            act_txt = diag_res["recommended_action"]
+                                            diag_block = (
+                                                "\nSpecification-Aware Diagnosis (CRITICAL):\n"
+                                                "- Fault Location: TEST FILE "
+                                                "(not production code)\n"
+                                                f"- Issue: {sum_txt}\n"
+                                                f"- Required Action: {act_txt}\n"
+                                                "- WARNING: Do NOT modify production code! "
+                                                "It implements correctly.\n"
+                                            )
+                                        elif diag_res.get("likely_fault") == "production":
+                                            sum_txt = diag_res["diagnosis_summary"]
+                                            act_txt = diag_res["recommended_action"]
+                                            diag_block = (
+                                                "\nSpecification-Aware Diagnosis:\n"
+                                                "- Fault Location: PRODUCTION CODE\n"
+                                                f"- Issue: {sum_txt}\n"
+                                                f"- Required Action: {act_txt}\n"
+                                                "- WARNING: Do NOT change test assertions to "
+                                                "match incorrect code. "
+                                                "Fix the production implementation.\n"
+                                            )
+                                    except Exception as exc:
+                                        logger.warning("Test diagnosis failed: %s", exc)
 
-                                action_instr = actionable["action_instruction"]
-                                if (
-                                    file_read_hashes
-                                    and aff_file
-                                    and any(aff_file in k for k in file_read_hashes)
-                                ):
-                                    action_instr = (
-                                        f"You already inspected '{aff_file}'. Do NOT call "
-                                        "'read_file' again. Apply a corrective edit with "
-                                        f"'edit_file' or 'write_file' to fix '{aff_file}', "
-                                        f"and re-run pytest with '{cmd_val}'."
+                                    action_instr = actionable["action_instruction"]
+                                    if (
+                                        file_read_hashes
+                                        and aff_file
+                                        and any(aff_file in k for k in file_read_hashes)
+                                    ):
+                                        action_instr = (
+                                            f"You already inspected '{aff_file}'. Do NOT call "
+                                            "'read_file' again. Apply a corrective edit with "
+                                            f"'edit_file' or 'write_file' to fix '{aff_file}', "
+                                            f"and re-run pytest with '{cmd_val}'."
+                                        )
+
+                                    loc_str = aff_file
+                                    if actionable.get("line_number"):
+                                        loc_str += f" (Line {actionable['line_number']})"
+                                    failing_line_str = ""
+                                    if actionable.get("failing_line"):
+                                        failing_line_str = (
+                                            f"- Failing Line: {actionable['failing_line']}\n"
+                                        )
+                                    tb_str = ""
+                                    if actionable.get("traceback"):
+                                        tb_lines = actionable["traceback"]
+                                        tb_str = f"- Relevant Traceback:\n```\n{tb_lines}\n```\n"
+
+                                    fail_sig = (
+                                        actionable.get("error_type"),
+                                        actionable.get("error_detail"),
+                                        actionable.get("affected_file"),
+                                        actionable.get("line_number"),
                                     )
+                                    ineffective_warning = ""
+                                    if (
+                                        last_test_failure_sig is not None
+                                        and fail_sig == last_test_failure_sig
+                                    ):
+                                        err_t = actionable["error_type"]
+                                        err_d = actionable["error_detail"]
+                                        ineffective_warning = (
+                                            "WARNING: The previous recovery action did NOT fix "
+                                            "the failure. "
+                                            f"The exact same error persists: '{err_t}: {err_d}'. "
+                                            "Do NOT repeat the previous ineffective edit. "
+                                            "Inspect the files with 'read_file' and apply an "
+                                            "alternate fix.\n"
+                                        )
+                                    last_test_failure_sig = fail_sig
 
-                                loc_str = aff_file
-                                if actionable.get("line_number"):
-                                    loc_str += f" (Line {actionable['line_number']})"
-                                failing_line_str = ""
-                                if actionable.get("failing_line"):
-                                    failing_line_str = (
-                                        f"- Failing Line: {actionable['failing_line']}\n"
+                                    pending_recovery_prompt = (
+                                        "Test Failure Diagnostic:\n"
+                                        f"- Process Exit Code: {exit_code}\n"
+                                        f"- Error: {actionable['error_type']} "
+                                        f"({actionable['error_detail']})\n"
+                                        f"- Location: {loc_str}\n"
+                                        f"{failing_line_str}"
+                                        f"{tb_str}"
+                                        f"{ineffective_warning}"
+                                        f"{diag_block}"
+                                        "- Action: "
+                                        + f"{action_instr}\n"
+                                        "- Guideline: Make the smallest safe edit with "
+                                        "'edit_file'. Do NOT overwrite/delete existing code or "
+                                        f"tests. After editing, rerun '{cmd_val}'."
                                     )
-                                tb_str = ""
-                                if actionable.get("traceback"):
-                                    tb_lines = actionable["traceback"]
-                                    tb_str = f"- Relevant Traceback:\n```\n{tb_lines}\n```\n"
-
-                                fail_sig = (
-                                    actionable.get("error_type"),
-                                    actionable.get("error_detail"),
-                                    actionable.get("affected_file"),
-                                    actionable.get("line_number"),
-                                )
-                                ineffective_warning = ""
-                                if (
-                                    last_test_failure_sig is not None
-                                    and fail_sig == last_test_failure_sig
-                                ):
-                                    err_t = actionable["error_type"]
-                                    err_d = actionable["error_detail"]
-                                    ineffective_warning = (
-                                        "WARNING: The previous recovery action did NOT fix "
-                                        "the failure. "
-                                        f"The exact same error persists: '{err_t}: {err_d}'. "
-                                        "Do NOT repeat the previous ineffective edit. Inspect the "
-                                        "files with 'read_file' and apply an alternate fix.\n"
+                                    skip_remaining = True
+                                    skip_reason = (
+                                        f"previous test command failed (exit code {exit_code}). "
+                                        "Inspect the test failure and tracebacks before proceeding."
                                     )
-                                last_test_failure_sig = fail_sig
-
-                                pending_recovery_prompt = (
-                                    "Test Failure Diagnostic:\n"
-                                    f"- Process Exit Code: {exit_code}\n"
-                                    f"- Error: {actionable['error_type']} "
-                                    f"({actionable['error_detail']})\n"
-                                    f"- Location: {loc_str}\n"
-                                    f"{failing_line_str}"
-                                    f"{tb_str}"
-                                    f"{ineffective_warning}"
-                                    f"{diag_block}"
-                                    f"- Action: {action_instr}\n"
-                                    "- Guideline: Make the smallest safe edit using 'edit_file'. "
-                                    "Do NOT overwrite or delete existing working code/tests. "
-                                    f"After editing, rerun '{cmd_val}'."
-                                )
-                                skip_remaining = True
-                                skip_reason = (
-                                    f"previous test command failed (exit code {exit_code}). "
-                                    "Inspect the test failure and tracebacks before proceeding."
-                                )
                         else:
                             result.evidence.execution_commands_run.append(cmd_val)
                             result.evidence.execution_exit_code = exit_code
@@ -3927,12 +4028,16 @@ class ReActAgent:
                                 result.evidence.unverified_requirements = unverified_items
                                 if cov_status == "FULL" and not unverified_items:
                                     result.evidence.verification_status = "VERIFIED"
-                                    if tool_res.output:
-                                        tool_res.output += (
-                                            "\n\n[VERIFICATION NOTICE] Program execution succeeded "
-                                            "(exit code 0) and all required behaviors are "
-                                            "verified. Conclude now with your final summary."
-                                        )
+                                    notice = (
+                                        "[VERIFICATION NOTICE] Command execution succeeded "
+                                        "(exit code 0) and all required checks are verified. "
+                                        "Conclude now with your final summary."
+                                    )
+                                    tool_res.output = (
+                                        f"{tool_res.output}\n\n{notice}"
+                                        if tool_res.output
+                                        else f"Exit code: 0\n\n{notice}"
+                                    )
                                 else:
                                     if (
                                         unverified_items
@@ -3950,10 +4055,18 @@ class ReActAgent:
                                 is_productive = False
                                 failed_command_retries += 1
                                 result.evidence.failed_command_retries = failed_command_retries
-                                last_diagnostic = (
-                                    f"Command '{cmd_val}' failed with exit code {exit_code}."
-                                )
-                                err_summary = (tool_res.output or tool_res.error or "")[:1000]
+                                fail_cat = str(tool_res.metadata.get("failure_category") or "")
+                                err_detail = tool_res.error or ""
+                                err_summary = (tool_res.output or err_detail or "")[:1000]
+                                if fail_cat:
+                                    last_diagnostic = (
+                                        f"Command '{cmd_val}' failed ({fail_cat}): "
+                                        f"{err_detail or f'exit code {exit_code}'}"
+                                    )
+                                else:
+                                    last_diagnostic = (
+                                        f"Command '{cmd_val}' failed with exit code {exit_code}."
+                                    )
                                 if (
                                     tool_res.metadata.get("input_unavailable")
                                     or "interactive terminal" in err_summary.lower()
@@ -3973,11 +4086,28 @@ class ReActAgent:
                                         "and pass required inputs via 'stdin_data' "
                                         "(e.g. stdin_data='0\\nC\\n')."
                                     )
+                                elif fail_cat in {
+                                    "invalid_arguments",
+                                    "unsupported_command",
+                                    "executable_not_found",
+                                    "workspace_violation",
+                                    "invalid_working_directory",
+                                }:
+                                    pending_recovery_prompt = (
+                                        "Command Failure Diagnostic:\n"
+                                        f"- Command: {cmd_val}\n"
+                                        f"- Failure Category: {fail_cat}\n"
+                                        f"- Error: {err_detail or err_summary}\n"
+                                        "- Action Required: Correct the command syntax, tool "
+                                        "arguments, or working directory using permitted commands "
+                                        "(do NOT edit source files for tool/environment errors)."
+                                    )
                                 else:
                                     pending_recovery_prompt = (
                                         f"Command Failure Diagnostic:\n"
                                         f"- Command: {cmd_val}\n"
                                         f"- Exit Code: {exit_code}\n"
+                                        f"- Error: {err_detail}\n"
                                         f"- Output:\n{err_summary}\n"
                                         "- Action Required: The executed command failed. Inspect "
                                         "the error above, apply a corrective edit with 'edit_file' "
@@ -3985,7 +4115,8 @@ class ReActAgent:
                                     )
                                 skip_remaining = True
                                 skip_reason = (
-                                    f"previous command '{cmd_val}' failed (exit code {exit_code})."
+                                    f"previous command '{cmd_val}' failed "
+                                    f"({fail_cat or f'exit code {exit_code}'})."
                                 )
 
                     # Update counters based on semantic productivity
@@ -4129,7 +4260,14 @@ class ReActAgent:
             else:
                 last_text_content = current_text
 
-            if consecutive_redundant >= self.max_consecutive_redundant:
+            coverage_budget_exhausted = (
+                partial_coverage_nudges > 0
+                and partial_coverage_nudges >= self.max_verification_nudges
+            )
+            if (
+                consecutive_redundant >= self.max_consecutive_redundant
+                and not coverage_budget_exhausted
+            ):
                 if recovery_attempts < self.max_recovery_attempts:
                     recovery_attempts += 1
                     result.evidence.recovery_attempts = recovery_attempts
