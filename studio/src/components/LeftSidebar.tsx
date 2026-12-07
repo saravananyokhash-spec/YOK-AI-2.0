@@ -481,14 +481,32 @@ export function LeftSidebar({
             {roleAssignments && Object.keys(roleAssignments).length > 0 ? (
               Object.entries(roleAssignments).map(([roleName, info]) => {
                 const isCloud = info.is_cloud === 'true';
+                const isUnimplemented = info.implemented === 'false';
                 const isInstalled = models.some(
                   (m) => m.id === info.model && m.status !== 'idle'
                 );
+                const note = isCloud
+                  ? '(cloud prohibited)'
+                  : isUnimplemented
+                    ? '(configured only)'
+                    : isInstalled
+                      ? ''
+                      : '(missing)';
                 return (
-                  <div key={roleName} className="compact-model-row">
+                  <div
+                    key={roleName}
+                    className="compact-model-row"
+                    title={info.execution_mechanism ?? `${roleName}: ${info.model}`}
+                  >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                       <span
-                        className={`status-dot ${isCloud ? 'idle' : isInstalled ? 'standby' : 'idle'}`}
+                        className={`status-dot ${
+                          isCloud || isUnimplemented
+                            ? 'idle'
+                            : isInstalled
+                              ? 'standby'
+                              : 'idle'
+                        }`}
                       />
                       <span
                         style={{
@@ -503,7 +521,7 @@ export function LeftSidebar({
                       </span>
                     </div>
                     <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>
-                      {roleName} {isCloud ? '(cloud disabled)' : ''}
+                      {roleName} {note}
                     </span>
                   </div>
                 );

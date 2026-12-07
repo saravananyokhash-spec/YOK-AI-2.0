@@ -68,6 +68,83 @@ export interface RoleAssignmentInfo {
   provider: string;
   model: string;
   is_cloud: string;
+  implemented?: string;
+  implementation_level?: string;
+  readiness_status?: string;
+  config_enabled?: string;
+  model_available?: string;
+  cloud_policy?: string;
+  execution_mechanism?: string;
+  live_state?: string;
+}
+
+export interface RegisteredAgentStatusPayload {
+  agent_id: string;
+  name: string;
+  role: string;
+  kind: 'diagnostic' | 'production_specialist' | 'pipeline_worker';
+  implemented: boolean;
+  registered_in_default_registry: boolean;
+  state: string;
+  enabled: boolean;
+  capabilities: string[];
+  allowed_tools: string[];
+  execution_mechanism: string;
+}
+
+export interface RoleCapabilityPayload {
+  role: string;
+  provider: string;
+  model: string;
+  role_source: string;
+  model_source: string;
+  is_cloud: boolean;
+  implemented: boolean;
+  implementation_level: 'implemented' | 'partial_cloud_only' | 'not_implemented';
+  config_enabled: boolean;
+  model_available?: boolean | null;
+  global_cloud_enabled: boolean;
+  effective_cloud_allowed: boolean;
+  cloud_policy: string;
+  execution_mechanism: string;
+  live_state: 'idle' | 'executing';
+  live_run_id?: string | null;
+  readiness_status:
+    | 'IMPLEMENTED'
+    | 'CONFIGURED_ONLY'
+    | 'DISABLED'
+    | 'UNAVAILABLE'
+    | 'NOT_IMPLEMENTED'
+    | 'NOT_VERIFIED';
+}
+
+export interface LocalModelRoleGroupPayload {
+  provider: string;
+  model: string;
+  installed?: boolean | null;
+  roles: string[];
+  implemented_roles: string[];
+  configured_only_roles: string[];
+}
+
+export interface AgentsStatusResponse {
+  cli_source_path: string;
+  local_only_enforced: boolean;
+  global_cloud_enabled: boolean;
+  ollama_url: string;
+  ollama_checked: boolean;
+  ollama_connected: boolean;
+  ollama_error?: string | null;
+  installed_local_models: string[];
+  registered_agents: RegisteredAgentStatusPayload[];
+  roles: RoleCapabilityPayload[];
+  local_model_groups: LocalModelRoleGroupPayload[];
+  distinct_local_models_count: number;
+  implemented_roles_count: number;
+  operational_local_roles_count: number;
+  active_run_id?: string | null;
+  active_run_mode?: string | null;
+  active_role?: string | null;
 }
 
 export interface ModelsResponse {
@@ -227,6 +304,36 @@ export interface FileDiffSummary {
   status: 'committed' | 'pending' | 'accepted' | 'rejected';
 }
 
+export interface TerminalSessionSummary {
+  session_id: string;
+  title: string;
+  workspace_path: string;
+  workspace_name: string;
+  shell: string;
+  status: 'running' | 'exited';
+  exit_code?: number | null;
+  cols: number;
+  rows: number;
+  created_at: string;
+  sandbox_notice: string;
+}
+
+export interface TerminalCreateResponse extends TerminalSessionSummary {
+  ws_token: string;
+  ws_path: string;
+}
+
+export interface TerminalListResponse {
+  sessions: TerminalSessionSummary[];
+  active_workspace_path: string;
+}
+
+export interface TerminalActionResponse {
+  session_id: string;
+  status: string;
+  detail: string;
+}
+
 export interface RunCancelResponse {
   run_id: string;
   status: string;
@@ -310,6 +417,8 @@ export const studioApi = {
 
   getModels: () => requestJson<ModelsResponse>('/api/models'),
 
+  getAgents: () => requestJson<AgentsStatusResponse>('/api/agents'),
+
   getWorkspace: () => requestJson<WorkspaceInfoResponse>('/api/workspace'),
 
   selectWorkspace: (path: string) =>
@@ -373,6 +482,8 @@ export const studioApi = {
     max_steps?: number;
     quick?: boolean;
     unsaved_paths?: string[];
+    original_objective?: string;
+    approved_files?: string[];
   }) =>
     requestJson<RunStartResponse>('/api/build', {
       method: 'POST',
@@ -387,6 +498,41 @@ export const studioApi = {
       `/api/runs/${encodeURIComponent(runId)}/cancel`,
       { method: 'POST' }
     ),
+
+  listTerminals: () => requestJson<TerminalListResponse>('/api/terminals'),
+
+  createTerminal: (payload?: { cols?: number; rows?: number; title?: string }) =>
+    requestJson<TerminalCreateResponse>('/api/terminals', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  resizeTerminal: (sessionId: string, cols: number, rows: number) =>
+    requestJson<TerminalActionResponse>(
+      `/api/terminals/${encodeURIComponent(sessionId)}/resize`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ cols, rows }),
+      }
+    ),
+
+  interruptTerminal: (sessionId: string) =>
+    requestJson<TerminalActionResponse>(
+      `/api/terminals/${encodeURIComponent(sessionId)}/interrupt`,
+      { method: 'POST' }
+    ),
+
+  closeTerminal: (sessionId: string) =>
+    requestJson<TerminalActionResponse>(
+      `/api/terminals/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' }
+    ),
+
+  buildTerminalWsUrl: (wsPath: string, wsToken: string) => {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const sep = wsPath.includes('?') ? '&' : '?';
+    return `${proto}//${window.location.host}${wsPath}${sep}token=${encodeURIComponent(wsToken)}`;
+  },
 
   submitApproval: (runId: string, approvalId: string, approved: boolean) =>
     requestJson<ApprovalDecisionResponse>(

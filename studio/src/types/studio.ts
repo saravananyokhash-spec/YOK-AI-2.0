@@ -135,6 +135,7 @@ export interface ChatMessage {
   tokenEstimate?: number;
   planPrompt?: string;
   planObjective?: string;
+  planFiles?: string[];
 }
 
 export interface ChatSession {

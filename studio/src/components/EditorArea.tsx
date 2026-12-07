@@ -6,6 +6,7 @@ import {
   Code2,
   FileCode2,
   GitCompare,
+  Play,
   RotateCcw,
   Save,
   X,
@@ -39,6 +40,14 @@ interface EditorAreaProps {
   onSwitchViewMode: (mode: 'code' | 'diff') => void;
   onAcceptDiff: (diffId: string) => void;
   onRejectDiff: (diffId: string) => void;
+  onRunActiveFile?: (path: string) => void;
+}
+
+const RUNNABLE_EXTENSIONS = ['.py', '.pyw', '.js', '.mjs', '.cjs', '.ps1'];
+
+function isRunnableFile(path: string): boolean {
+  const lower = path.toLowerCase();
+  return RUNNABLE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 export function EditorArea({
@@ -60,6 +69,7 @@ export function EditorArea({
   onSwitchViewMode,
   onAcceptDiff,
   onRejectDiff,
+  onRunActiveFile,
 }: EditorAreaProps) {
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoDefinedRef = useRef(false);
@@ -259,6 +269,17 @@ export function EditorArea({
                 <Save size={11} /> Save
               </button>
             </>
+          )}
+          {!showDiffView && activeFile && onRunActiveFile && isRunnableFile(activeFile.path) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: 22 }}
+              onClick={() => onRunActiveFile(activeFile.path)}
+              title="Run active file in integrated PowerShell terminal"
+            >
+              <Play size={11} /> Run
+            </button>
           )}
         </div>
       </div>

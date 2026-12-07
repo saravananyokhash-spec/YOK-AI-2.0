@@ -6,8 +6,6 @@ import contextlib
 import difflib
 import hashlib
 import re
-import shlex
-import subprocess
 import threading
 import uuid
 from collections.abc import Callable
@@ -183,51 +181,136 @@ class StudioRestrictedCommandTool(BaseTool):
 
     @property
     def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {"command": {"type": "string"}},
-            "required": ["command"],
-            "additionalProperties": False,
-        }
+        from yok_ai.tools.command_utils import STANDARD_COMMAND_PARAMETERS
+
+        return STANDARD_COMMAND_PARAMETERS
 
     def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        from yok_ai.tools.command_utils import (
+            build_isolated_command_env,
+            execute_bounded_argv,
+            resolve_permitted_executable,
+            resolve_workspace_working_dir,
+            split_command_tokens,
+        )
+
         if self._cancel_event.is_set():
-            return ToolResult(success=False, error="Execution cancelled by user.")
-        command = str(arguments.get("command") or "").strip()
+            return ToolResult(
+                success=False,
+                error="Execution cancelled by user.",
+                metadata={"failure_category": "cancelled"},
+            )
+        command = arguments.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return ToolResult(
+                success=False,
+                error="Invalid tool arguments: 'command' must be a non-empty string.",
+                metadata={"failure_category": "invalid_arguments"},
+            )
+        command = command.strip()
+        raw_mode = str(arguments.get("execution_mode") or "captured").strip().lower()
+        if raw_mode == "interactive":
+            return ToolResult(
+                success=False,
+                error="Interactive execution mode is disabled in Studio automated builds.",
+                metadata={
+                    "failure_category": "invalid_arguments",
+                    "restricted_command_blocked": True,
+                },
+            )
         allowed, reason = validate_studio_shell_command(command)
         if not allowed:
             return ToolResult(
                 success=False,
                 error=reason,
-                metadata={"restricted_command_blocked": True, "approval_denied": True},
+                metadata={
+                    "restricted_command_blocked": True,
+                    "failure_category": "unsupported_command",
+                },
             )
         if not self._approve("command", (command,)):
             return ToolResult(
                 success=False,
                 error="Command execution denied by user.",
-                metadata={"approval_denied": True},
+                metadata={
+                    "authorized": False,
+                    "approval_denied": True,
+                    "failure_category": "authorization_denied",
+                },
             )
-        parts = shlex.split(command, posix=False)
         try:
-            proc = subprocess.run(
-                parts,
-                cwd=str(context.workspace.resolve()),
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=min(float(context.timeout or 20.0), 30.0),
-                check=False,
+            argv = split_command_tokens(command)
+        except ValueError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Malformed command syntax: {exc}",
+                metadata={"failure_category": "invalid_arguments", "authorized": True},
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return ToolResult(success=False, error=f"Command failed: {exc}")
-
-        combined = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
-        combined = sanitize_secret(combined)[:6000]
+        cwd, cwd_cat, cwd_err = resolve_workspace_working_dir(
+            context.workspace, arguments.get("working_directory") or arguments.get("cwd")
+        )
+        if cwd is None:
+            return ToolResult(
+                success=False,
+                error=cwd_err or "Invalid working directory.",
+                metadata={
+                    "failure_category": cwd_cat or "invalid_working_directory",
+                    "authorized": True,
+                },
+            )
+        allowed_stems = frozenset({"python", "python3", "py", "pytest", "py.test", "node"})
+        resolved_argv, res_cat, res_err = resolve_permitted_executable(
+            argv, context.workspace, allowed_stems=allowed_stems
+        )
+        if resolved_argv is None:
+            return ToolResult(
+                success=False,
+                error=res_err or "Command executable unavailable.",
+                metadata={
+                    "failure_category": res_cat or "executable_not_found",
+                    "authorized": True,
+                    "cwd": str(cwd),
+                },
+            )
+        timeout_arg = arguments.get("timeout_seconds")
+        if timeout_arg is None:
+            timeout_arg = arguments.get("timeout")
+        timeout = min(
+            30.0,
+            max(0.5, float(timeout_arg if timeout_arg is not None else (context.timeout or 20.0))),
+        )
+        stdin_val = arguments.get("stdin_data")
+        if stdin_val is None:
+            stdin_val = arguments.get("stdin")
+        if stdin_val is None:
+            stdin_val = arguments.get("input")
+        stdin_text = str(stdin_val) if stdin_val is not None else None
+        env = build_isolated_command_env(resolved_argv[0], inherit_pythonpath=True)
+        outcome = execute_bounded_argv(
+            resolved_argv,
+            cwd=cwd,
+            env=env,
+            stdin_text=stdin_text,
+            timeout=timeout,
+            cancel_event=self._cancel_event,
+            max_output_bytes=200_000,
+        )
+        combined = "\n".join(p for p in (outcome.stdout, outcome.stderr) if p).strip()[:6000]
         return ToolResult(
-            success=proc.returncode == 0,
+            success=outcome.success,
             output=combined,
-            error=None if proc.returncode == 0 else f"Command exited with code {proc.returncode}",
-            metadata={"exit_code": proc.returncode},
+            error=outcome.error,
+            metadata={
+                "exit_code": outcome.exit_code,
+                "failure_category": outcome.failure_category,
+                "resolved_executable": outcome.resolved_executable,
+                "cwd": outcome.cwd,
+                "has_stdout": bool(outcome.stdout.strip()),
+                "has_stderr": bool(outcome.stderr.strip()),
+                "timed_out": outcome.timed_out,
+                "authorized": True,
+                "isolated": False,
+            },
         )
 
 
@@ -427,26 +510,44 @@ def _compute_committed_diffs(
 
 def _format_plan_markdown(plan: TaskPlan, inspected: list[str], warnings: list[str]) -> str:
     lines: list[str] = [f"### Plan: {plan.objective}"]
+
+    lines.append("\n**Architecture:**")
     if plan.technology_stack:
-        lines.append(f"**Stack:** {', '.join(plan.technology_stack)}")
+        lines.append(f"- Stack: {', '.join(plan.technology_stack)}")
     if plan.entry_point:
-        lines.append(f"**Entry point:** `{plan.entry_point}`")
+        lines.append(f"- Entry point: `{plan.entry_point}`")
+    if plan.module_contracts:
+        for mc in plan.module_contracts:
+            exp = f" (exports: {', '.join(mc.exports[:6])})" if mc.exports else ""
+            lines.append(f"- `{mc.file}`: {mc.responsibility}{exp}")
+    if plan.shared_data_contracts:
+        lines.append("- Data contracts: " + "; ".join(plan.shared_data_contracts))
+
+    lines.append("\n**Affected Files:**")
     if plan.required_files:
+        lines.append("- Target files: " + ", ".join(f"`{f}`" for f in plan.required_files))
+    else:
+        lines.append("- Target files: none specified")
+    if plan.required_directories:
         lines.append(
-            "**Target files:** " + ", ".join(f"`{f}`" for f in plan.required_files)
+            "- Directories: " + ", ".join(f"`{d}`" for d in plan.required_directories)
         )
     if inspected:
         lines.append(
-            "**Inspected workspace files (read-only):** "
-            + ", ".join(f"`{f}`" for f in inspected)
+            "- Inspected read-only: " + ", ".join(f"`{f}`" for f in inspected)
         )
-    lines.append("\n**Implementation Steps:**")
+
+    lines.append("\n**Tasks:**")
     for idx, step in enumerate(plan.steps, 1):
         lines.append(f"{idx}. {step}")
+
+    lines.append("\n**Validation Approach:**")
     if plan.verification_criteria:
-        lines.append("\n**Verification Criteria:**")
         for crit in plan.verification_criteria:
             lines.append(f"- {crit}")
+    else:
+        lines.append("- Static syntax & dependency verification")
+
     if warnings:
         lines.append("\n**Planner Notes:** " + "; ".join(warnings))
     return "\n".join(lines)
@@ -546,6 +647,33 @@ class StudioRunManager:
         if rec is None:
             raise StudioRunNotFoundError(f"Unknown run ID: {run_id}")
         return rec
+
+    def get_live_role_telemetry(self) -> dict[str, Any]:
+        """Return genuine active run role telemetry, or idle defaults when no run is active."""
+        with self._lock:
+            candidates = list(self._runs.values())
+
+        for rec in reversed(candidates):
+            with rec.cond:
+                if rec.status in TERMINAL_RUN_STATUSES:
+                    continue
+                active_role: str | None = None
+                for evt in reversed(rec.events):
+                    if evt.event_type == "role_routed":
+                        raw = str(evt.data.get("role") or "").strip().lower()
+                        if raw:
+                            active_role = raw
+                            break
+                if active_role is None and rec.routes:
+                    raw = str(rec.routes[-1].get("role") or "").strip().lower()
+                    if raw:
+                        active_role = raw
+                return {
+                    "run_id": rec.run_id,
+                    "mode": rec.mode,
+                    "active_role": active_role,
+                }
+        return {"run_id": None, "mode": None, "active_role": None}
 
     def _validate_local_config(self, cfg: YokConfig) -> dict[str, Any]:
         assignments = {
@@ -827,6 +955,11 @@ class StudioRunManager:
             for p in payload.unsaved_paths
             if p and p.strip()
         }
+        approved_plan_files = {
+            normalize_workspace_rel_path(p)
+            for p in payload.approved_files
+            if p and p.strip()
+        }
 
         def worker() -> None:
             providers = None
@@ -857,23 +990,28 @@ class StudioRunManager:
                         or "tests" in Path(np).parts
                         for np in norm_paths
                     )
+                    plan_authorized = (
+                        operation == "modify"
+                        and bool(approved_plan_files)
+                        and all(np in approved_plan_files for np in norm_paths)
+                    )
 
                     if (
-                        payload.approval_scope == "safe-auto"
-                        and operation == "modify"
-                        and not has_unsaved_conflict
-                        and not is_test_path
-                    ):
+                        (payload.approval_scope == "safe-auto" and operation == "modify")
+                        or plan_authorized
+                    ) and not has_unsaved_conflict and not is_test_path:
+                        source_label = "Plan-approved" if plan_authorized else "Auto-approved"
                         rec.emit(
                             "Approval Guard",
                             "approval_resolved",
-                            f"Auto-approved modify on {', '.join(norm_paths)}",
+                            f"{source_label} modify on {', '.join(norm_paths)}",
                             phase="build",
                             data={
                                 "operation": operation,
                                 "paths": norm_paths,
                                 "approved": True,
-                                "auto": True,
+                                "auto": not plan_authorized,
+                                "plan_authorized": plan_authorized,
                             },
                         )
                         return True
@@ -1050,8 +1188,21 @@ class StudioRunManager:
                         )
 
                 cmd_tool = StudioRestrictedCommandTool(approve, rec.cancel_event)
+                effective_obj = (payload.original_objective or "").strip()
+                if not effective_obj and payload.prompt.lstrip().startswith("### Plan:"):
+                    first_line = payload.prompt.strip().splitlines()[0]
+                    effective_obj = first_line.removeprefix("### Plan:").strip()
+                effective_task = payload.prompt
+                if (
+                    effective_obj
+                    and effective_obj not in payload.prompt
+                ):
+                    effective_task = (
+                        f"{effective_obj}\n\n"
+                        f"Approved plan notes: {payload.prompt.strip()}"
+                    )
                 outcome = self._build_executor(
-                    payload.prompt,
+                    effective_task,
                     ws,
                     cfg,
                     router,
@@ -1063,6 +1214,12 @@ class StudioRunManager:
                     quick=payload.quick,
                     command_tool=cmd_tool,
                     observer=observer,
+                    **(
+                        {"original_objective": effective_obj}
+                        if effective_obj else {}
+                    ),
+                    **({"approved_files": tuple(sorted(approved_plan_files))}
+                       if approved_plan_files else {}),
                 )
 
                 after_snapshots = _snapshot_workspace_texts(ws)
@@ -1101,6 +1258,7 @@ class StudioRunManager:
                     "GENERATED",
                     "GENERATED_WITH_WARNINGS",
                     "FILESYSTEM_VERIFIED",
+                    "FILESYSTEM_OPERATIONS_VERIFIED",
                 }
                 final_msg = sanitize_secret(outcome.execution.final_message)
                 warnings = list((outcome.delivery or {}).get("warnings") or [])

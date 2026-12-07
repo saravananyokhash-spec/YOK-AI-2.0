@@ -10,9 +10,11 @@ import {
 import { EditorArea } from './components/EditorArea';
 import { LeftSidebar } from './components/LeftSidebar';
 import { StatusBar } from './components/StatusBar';
+import type { TerminalPanelHandle } from './components/TerminalPanel';
 import { TopBar } from './components/TopBar';
 import { DEFAULT_PREFERENCES, INITIAL_SESSIONS } from './data/demoWorkspace';
 import {
+  type AgentsStatusResponse,
   type ApprovalRequestDetail,
   type BackendWorkspaceTreeNode,
   type ChatMessagePayload,
@@ -233,6 +235,16 @@ export function App() {
   const [roleAssignments, setRoleAssignments] = useState<
     Record<string, RoleAssignmentInfo>
   >({});
+  const [agentStatus, setAgentStatus] = useState<AgentsStatusResponse | null>(
+    null
+  );
+  const [executionStrategy, setExecutionStrategy] = useState<string | null>(
+    null
+  );
+  const [activeRoleText, setActiveRoleText] = useState<string | null>(null);
+  const [verificationStatus, setVerificationStatus] = useState<string | null>(
+    null
+  );
   const [planSteps, setPlanSteps] = useState<PlanStep[]>([]);
   const [timeline, setTimeline] = useState<AgentTimelineEvent[]>([]);
   const [problems] = useState<ProblemItem[]>([]);
@@ -242,7 +254,6 @@ export function App() {
   const [activeDiffId, setActiveDiffId] = useState<string | null>(null);
   const [editorViewMode, setEditorViewMode] = useState<'code' | 'diff'>('code');
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(EMPTY_TELEMETRY);
-  const [terminalFeed, setTerminalFeed] = useState<string[]>([]);
   const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
   const [jumpToLine, setJumpToLine] = useState<{
     path: string;
@@ -257,6 +268,7 @@ export function App() {
     useState<ApprovalRequestDetail | null>(null);
 
   const activeRunCancelRef = useRef<(() => void) | null>(null);
+  const terminalPanelRef = useRef<TerminalPanelHandle | null>(null);
   const filesRef = useRef(files);
   const dragStateRef = useRef<{
     kind: 'explorer' | 'agent' | 'bottom' | null;
@@ -364,9 +376,10 @@ export function App() {
   const loadBackendSnapshot = useCallback(
     async (openPreferredFile = false) => {
       try {
-        const [health, modelsRes, wsInfo, treeRes] = await Promise.all([
+        const [health, modelsRes, agentsRes, wsInfo, treeRes] = await Promise.all([
           studioApi.getHealth(),
           studioApi.getModels(),
+          studioApi.getAgents().catch(() => null),
           studioApi.getWorkspace(),
           studioApi.getWorkspaceTree(),
         ]);
@@ -375,6 +388,9 @@ export function App() {
         setOllamaConnected(modelsRes.ollama_connected);
         setWorkspaceInfo(wsInfo);
         setRoleAssignments(modelsRes.role_assignments ?? {});
+        if (agentsRes) {
+          setAgentStatus(agentsRes);
+        }
 
         const convertedTree = convertBackendTree(treeRes.tree);
         const flatPaths = flattenWorkspacePaths(treeRes.tree);
@@ -547,15 +563,6 @@ export function App() {
     [appendLog, appendOutput, loadBackendSnapshot]
   );
 
-  const handleReadFileText = useCallback(async (path: string) => {
-    try {
-      const res = await studioApi.readFile(path);
-      return res.content;
-    } catch {
-      return null;
-    }
-  }, []);
-
   const handleCloseTab = useCallback(
     (path: string) => {
       setOpenTabs((prev) => {
@@ -599,6 +606,42 @@ export function App() {
       }
     },
     [files, fileHashes, appendLog, appendOutput]
+  );
+
+  const handleRunActiveFile = useCallback(
+    async (path: string) => {
+      const lower = path.toLowerCase();
+      let cmd: string | null = null;
+      if (lower.endsWith('.py') || lower.endsWith('.pyw')) {
+        cmd = `python "${path}"`;
+      } else if (
+        lower.endsWith('.js') ||
+        lower.endsWith('.mjs') ||
+        lower.endsWith('.cjs')
+      ) {
+        cmd = `node "${path}"`;
+      } else if (lower.endsWith('.ps1')) {
+        const psRel = path.replace(/\//g, '\\');
+        cmd = `& ".\\${psRel}"`;
+      }
+      if (!cmd) return;
+
+      const vf = filesRef.current[path];
+      if (vf && vf.content !== vf.savedContent) {
+        await handleSaveFile(path);
+      }
+
+      setPreferences((p) => ({
+        ...p,
+        bottomPanelCollapsed: false,
+        activeBottomTab: 'terminal',
+      }));
+      await terminalPanelRef.current?.runCommandInWorkspace(
+        cmd,
+        workspaceInfo.workspace_path
+      );
+    },
+    [handleSaveFile, workspaceInfo.workspace_path]
   );
 
   const handleRevertFile = useCallback(async (path: string) => {
@@ -783,10 +826,20 @@ export function App() {
       prompt: string,
       attachedPaths: string[],
       sessionId: string,
-      assistantMsgId: string
+      assistantMsgId: string,
+      buildOptions?: {
+        approvedFiles?: string[];
+        originalObjective?: string;
+      }
     ) => {
       const sseController = new AbortController();
       let currentRunId = '';
+      setExecutionStrategy(null);
+      setActiveRoleText(null);
+      setVerificationStatus(mode === 'plan' ? 'PLANNING' : 'RUNNING');
+      if (mode === 'build' && !buildOptions?.approvedFiles?.length) {
+        setPlanSteps([]);
+      }
 
       try {
         const startRes =
@@ -801,6 +854,8 @@ export function App() {
                 unsaved_paths: Object.values(filesRef.current)
                   .filter((f) => f.content !== f.savedContent)
                   .map((f) => f.path),
+                approved_files: buildOptions?.approvedFiles,
+                original_objective: buildOptions?.originalObjective,
               });
 
         currentRunId = startRes.run_id;
@@ -819,13 +874,54 @@ export function App() {
             );
             const data = evt.data ?? {};
 
+            if (evt.event_type === 'role_routed') {
+              const r = String(data.role ?? '');
+              const mdl = String(data.model ?? '');
+              if (r) setActiveRoleText(`${r} (${mdl})`);
+            }
+
+            if (evt.event_type === 'orchestrator_dispatch') {
+              const strat = String(data.strategy ?? 'COHERENT');
+              const dispatches = Number(data.dispatch_count ?? 1);
+              setExecutionStrategy(`${strat} (${dispatches} dispatch)`);
+            }
+
+            if (evt.event_type === 'tool_started' && mode === 'build') {
+              const toolName = String(data.tool ?? 'tool');
+              const relPath = String(data.path ?? '');
+              setPlanSteps((prev) => [
+                ...prev.slice(-24),
+                {
+                  id: evt.id,
+                  title: relPath ? `${toolName}: ${relPath}` : toolName,
+                  detail: `Step ${String(data.step ?? '?')}`,
+                  phase: 'code',
+                  status: 'active',
+                  fileRef: relPath || undefined,
+                },
+              ]);
+            }
+
             if (evt.event_type === 'terminal_line' && typeof data.line === 'string') {
-              setTerminalFeed((prev) => [...prev, `${data.line}\r\n`]);
               appendOutput('Agent', data.line, 'normal');
             }
 
             if (evt.event_type === 'tool_result') {
               const ok = Boolean(data.success);
+              if (mode === 'build') {
+                setPlanSteps((prev) => {
+                  const idx = [...prev]
+                    .reverse()
+                    .findIndex((s) => s.status === 'active');
+                  if (idx === -1) return prev;
+                  const targetIdx = prev.length - 1 - idx;
+                  return prev.map((s, i) =>
+                    i === targetIdx
+                      ? { ...s, status: ok ? 'done' : 'error' }
+                      : s
+                  );
+                });
+              }
               appendLog(
                 ok ? 'INFO' : 'WARN',
                 'studio.tools',
@@ -885,6 +981,10 @@ export function App() {
         );
 
         const finalSnap = await studioApi.getRun(currentRunId);
+        setActiveRoleText(null);
+        setVerificationStatus(
+          finalSnap.verification_status ?? finalSnap.status.toUpperCase()
+        );
 
         if (mode === 'plan') {
           if (finalSnap.plan) {
@@ -913,6 +1013,7 @@ export function App() {
                             planPrompt:
                               finalSnap.status === 'completed' ? prompt : undefined,
                             planObjective: finalSnap.plan?.objective,
+                            planFiles: finalSnap.plan?.required_files,
                           }
                         : m
                     ),
@@ -995,8 +1096,13 @@ export function App() {
         setIsStreaming(false);
         setIsStopping(false);
         setActiveRunId(null);
+        setActiveRoleText(null);
         setPendingApproval(null);
         activeRunCancelRef.current = null;
+        void studioApi
+          .getAgents()
+          .then((res) => setAgentStatus(res))
+          .catch(() => {});
       }
     },
     [
@@ -1015,7 +1121,11 @@ export function App() {
       prompt: string,
       attachments: ChatAttachment[],
       _quickAction?: QuickActionId,
-      modeOverride?: AgentMode
+      modeOverride?: AgentMode,
+      buildOptions?: {
+        approvedFiles?: string[];
+        originalObjective?: string;
+      }
     ) => {
       if (isStreaming) return;
 
@@ -1097,7 +1207,8 @@ export function App() {
           prompt,
           attachedPaths,
           activeSessionId,
-          assistantMsgId
+          assistantMsgId,
+          buildOptions
         );
         return;
       }
@@ -1253,10 +1364,17 @@ export function App() {
   );
 
   const handleBuildFromPlan = useCallback(
-    (planPrompt: string) => {
+    (
+      planPrompt: string,
+      approvedFiles?: string[],
+      originalObjective?: string
+    ) => {
       if (isStreaming) return;
       setPreferences((p) => ({ ...p, activeMode: 'build' }));
-      void handleSendPrompt(planPrompt, [], undefined, 'build');
+      void handleSendPrompt(planPrompt, [], undefined, 'build', {
+        approvedFiles,
+        originalObjective,
+      });
     },
     [isStreaming, handleSendPrompt]
   );
@@ -1398,13 +1516,36 @@ export function App() {
       {
         id: 'open-terminal',
         category: 'Dock',
-        label: 'Focus Workspace CLI Terminal',
+        label: 'Focus PowerShell Terminal',
         run: () =>
           setPreferences((p) => ({
             ...p,
             bottomPanelCollapsed: false,
             activeBottomTab: 'terminal',
           })),
+      },
+      {
+        id: 'new-terminal',
+        category: 'Terminal',
+        label: 'New PowerShell Terminal in Active Workspace',
+        run: () => {
+          setPreferences((p) => ({
+            ...p,
+            bottomPanelCollapsed: false,
+            activeBottomTab: 'terminal',
+          }));
+          void terminalPanelRef.current?.createSessionInCurrentWorkspace();
+        },
+      },
+      {
+        id: 'run-active-file',
+        category: 'Terminal',
+        label: 'Run Active File in Terminal',
+        run: () => {
+          if (activeFilePath) {
+            void handleRunActiveFile(activeFilePath);
+          }
+        },
       },
       {
         id: 'reset-studio',
@@ -1418,9 +1559,11 @@ export function App() {
   }, [
     workspacePaths,
     preferences.theme,
+    activeFilePath,
     handleOpenFile,
     handleRefreshTree,
     handleResetWorkspace,
+    handleRunActiveFile,
   ]);
 
   const handleSelectRailView = (view: ActivityRailView) => {
@@ -1546,6 +1689,7 @@ export function App() {
             onSwitchViewMode={setEditorViewMode}
             onAcceptDiff={handleAcceptDiff}
             onRejectDiff={handleRejectDiff}
+            onRunActiveFile={(p) => void handleRunActiveFile(p)}
           />
 
           {!preferences.agentPanelCollapsed && (
@@ -1560,6 +1704,10 @@ export function App() {
                 width={preferences.agentPanelWidth}
                 models={models}
                 roleAssignments={roleAssignments}
+                agentStatus={agentStatus}
+                executionStrategy={executionStrategy}
+                activeRoleText={activeRoleText}
+                verificationStatus={verificationStatus}
                 planSteps={planSteps}
                 timeline={timeline}
                 telemetry={telemetry}
@@ -1587,11 +1735,9 @@ export function App() {
           activeTab={preferences.activeBottomTab}
           theme={preferences.theme}
           workspaceName={workspaceInfo.workspace_name}
-          gitBranch={workspaceInfo.git_branch ?? null}
+          workspacePath={workspaceInfo.workspace_path}
           workspacePaths={workspacePaths}
           backendConnected={backendConnected}
-          ollamaConnected={ollamaConnected}
-          onReadFile={handleReadFileText}
           sessions={sessions}
           activeSessionId={activeSessionId}
           activeMode={preferences.activeMode}
@@ -1609,7 +1755,8 @@ export function App() {
           outputLines={outputLines}
           problems={problems}
           logs={logs}
-          terminalFeed={terminalFeed}
+          terminalRef={terminalPanelRef}
+          onWorkspaceActivity={() => void handleRefreshTree()}
           onSelectTab={(tab) =>
             setPreferences((p) => ({ ...p, activeBottomTab: tab }))
           }

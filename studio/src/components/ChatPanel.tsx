@@ -58,7 +58,11 @@ interface ChatPanelProps {
     quickAction?: QuickActionId,
     modeOverride?: AgentMode
   ) => void;
-  onBuildFromPlan?: (planPrompt: string) => void;
+  onBuildFromPlan?: (
+    planPrompt: string,
+    approvedFiles?: string[],
+    originalObjective?: string
+  ) => void;
   onApprovalDecision?: (approvalId: string, approved: boolean) => void;
   onStopStreaming: () => void;
   onOpenDiff: (diffId: string) => void;
@@ -290,14 +294,33 @@ export function ChatPanel({
               />
 
               {msg.planPrompt && onBuildFromPlan && (
-                <div style={{ marginTop: 8 }}>
+                <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={isStreaming}
+                    onClick={() => {
+                      onChangeMode('plan');
+                      setDraft(
+                        `Revise the implementation plan for "${msg.planPrompt}": `
+                      );
+                    }}
+                  >
+                    <Compass size={12} /> Revise Plan
+                  </button>
                   <button
                     type="button"
                     className="btn-primary"
                     disabled={isStreaming}
-                    onClick={() => onBuildFromPlan(msg.planPrompt!)}
+                    onClick={() =>
+                      onBuildFromPlan(
+                        msg.planObjective ?? msg.planPrompt!,
+                        msg.planFiles ?? [],
+                        msg.planPrompt!
+                      )
+                    }
                   >
-                    <Hammer size={12} /> Build This Plan
+                    <Hammer size={12} /> Approve &amp; Build
                   </button>
                 </div>
               )}

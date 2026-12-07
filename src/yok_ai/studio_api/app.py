@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from yok_ai.studio_api.runs import TERMINAL_RUN_STATUSES, StudioRunManager
 from yok_ai.studio_api.schemas import (
+    AgentsStatusResponse,
     ApprovalDecisionRequest,
     ApprovalDecisionResponse,
     BuildRequestPayload,
@@ -30,12 +34,22 @@ from yok_ai.studio_api.schemas import (
     RunCancelResponse,
     RunStartResponse,
     RunStatusResponse,
+    TerminalActionResponse,
+    TerminalCreateRequest,
+    TerminalCreateResponse,
+    TerminalListResponse,
+    TerminalResizeRequest,
     WorkspaceInfoResponse,
     WorkspaceSelectRequest,
     WorkspaceTreeResponse,
 )
-from yok_ai.studio_api.security import LOCALHOST_ORIGIN_RE, verify_local_studio_request
+from yok_ai.studio_api.security import (
+    LOCALHOST_ORIGIN_RE,
+    verify_local_studio_request,
+    verify_terminal_websocket,
+)
 from yok_ai.studio_api.service import StudioBackendService, StudioError
+from yok_ai.studio_api.terminal import TerminalError, TerminalNotFoundError
 
 
 def create_studio_app(
@@ -45,11 +59,19 @@ def create_studio_app(
     """Create the local-only FastAPI app for YOK-AI 2.0 Studio."""
     backend = service or StudioBackendService(initial_workspace=initial_workspace)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            backend.close()
+
     app = FastAPI(
         title="YOK-AI 2.0 Studio API",
-        version="0.2.0",
+        version="0.3.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        lifespan=lifespan,
     )
     app.state.studio_service = backend
 
@@ -57,17 +79,22 @@ def create_studio_app(
         CORSMiddleware,
         allow_origin_regex=LOCALHOST_ORIGIN_RE.pattern,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
             "Last-Event-ID",
             "X-YOK-Studio-Request",
             "X-YOK-Studio-Token",
+            "X-YOK-Terminal-Token",
         ],
     )
 
     @app.exception_handler(StudioError)
     async def handle_studio_error(_request: Request, exc: StudioError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    @app.exception_handler(TerminalError)
+    async def handle_terminal_error(_request: Request, exc: TerminalError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
     sec_dep = [Depends(verify_local_studio_request)]
@@ -83,6 +110,10 @@ def create_studio_app(
     @app.get("/api/models", response_model=ModelsResponse, dependencies=sec_dep)
     def get_models() -> ModelsResponse:
         return backend.get_models()
+
+    @app.get("/api/agents", response_model=AgentsStatusResponse, dependencies=sec_dep)
+    def get_agents() -> AgentsStatusResponse:
+        return backend.get_agents_status()
 
     @app.get("/api/workspace", response_model=WorkspaceInfoResponse, dependencies=sec_dep)
     def get_workspace() -> WorkspaceInfoResponse:
@@ -236,5 +267,114 @@ def create_studio_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.get("/api/terminals", response_model=TerminalListResponse, dependencies=sec_dep)
+    def list_terminals() -> TerminalListResponse:
+        return backend.list_terminals()
+
+    @app.post("/api/terminals", response_model=TerminalCreateResponse, dependencies=sec_dep)
+    def create_terminal(payload: TerminalCreateRequest | None = None) -> TerminalCreateResponse:
+        return backend.create_terminal(payload or TerminalCreateRequest())
+
+    @app.post(
+        "/api/terminals/{session_id}/resize",
+        response_model=TerminalActionResponse,
+        dependencies=sec_dep,
+    )
+    def resize_terminal(
+        session_id: str, payload: TerminalResizeRequest
+    ) -> TerminalActionResponse:
+        return backend.resize_terminal(session_id, payload)
+
+    @app.post(
+        "/api/terminals/{session_id}/interrupt",
+        response_model=TerminalActionResponse,
+        dependencies=sec_dep,
+    )
+    def interrupt_terminal(session_id: str) -> TerminalActionResponse:
+        return backend.interrupt_terminal(session_id)
+
+    @app.delete(
+        "/api/terminals/{session_id}",
+        response_model=TerminalActionResponse,
+        dependencies=sec_dep,
+    )
+    def close_terminal(session_id: str) -> TerminalActionResponse:
+        return backend.close_terminal(session_id)
+
+    @app.websocket("/api/terminals/{session_id}/ws")
+    async def terminal_websocket(websocket: WebSocket, session_id: str) -> None:
+        try:
+            record = backend.get_terminal_record(session_id)
+        except TerminalNotFoundError:
+            await websocket.close(
+                code=status.WS_1008_POLICY_VIOLATION,
+                reason="Unknown terminal session",
+            )
+            return
+
+        verify_terminal_websocket(websocket, record.ws_token)
+        await websocket.accept()
+
+        loop = asyncio.get_running_loop()
+        replay, queue = record.attach(loop)
+
+        async def _sender() -> None:
+            for item in replay:
+                await websocket.send_json(item)
+            while True:
+                msg = await queue.get()
+                await websocket.send_json(msg)
+
+        async def _receiver() -> None:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    backend.write_terminal_input(session_id, raw_text)
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "").strip().lower()
+                if mtype == "input":
+                    data = msg.get("data")
+                    if isinstance(data, str):
+                        backend.write_terminal_input(session_id, data)
+                elif mtype == "resize":
+                    cols = msg.get("cols")
+                    rows = msg.get("rows")
+                    if isinstance(cols, int) and isinstance(rows, int):
+                        backend.resize_terminal(
+                            session_id, TerminalResizeRequest(cols=cols, rows=rows)
+                        )
+                elif mtype == "interrupt":
+                    backend.interrupt_terminal(session_id)
+
+        sender_task = asyncio.create_task(_sender())
+        receiver_task = asyncio.create_task(_receiver())
+        try:
+            done, pending = await asyncio.wait(
+                {sender_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            for t in done:
+                exc = t.exception()
+                if exc is not None and not isinstance(
+                    exc, (WebSocketDisconnect, asyncio.CancelledError)
+                ):
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "error", "detail": str(exc)})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            record.detach(queue)
+            for t in (sender_task, receiver_task):
+                if not t.done():
+                    t.cancel()
+            with contextlib.suppress(Exception):
+                await websocket.close()
 
     return app

@@ -6,7 +6,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { RoleAssignmentInfo } from '../services/studioApi';
+import type {
+  AgentsStatusResponse,
+  RoleAssignmentInfo,
+  RoleCapabilityPayload,
+} from '../services/studioApi';
 import type {
   AgentTimelineEvent,
   PlanStep,
@@ -18,6 +22,10 @@ interface AgentCollabPanelProps {
   width: number;
   models: SimulatedModel[];
   roleAssignments?: Record<string, RoleAssignmentInfo>;
+  agentStatus?: AgentsStatusResponse | null;
+  executionStrategy?: string | null;
+  activeRoleText?: string | null;
+  verificationStatus?: string | null;
   planSteps: PlanStep[];
   timeline: AgentTimelineEvent[];
   telemetry: TelemetrySnapshot;
@@ -27,10 +35,30 @@ interface AgentCollabPanelProps {
 
 type CollabSubTab = 'overview' | 'timeline' | 'tokens';
 
+function roleBadgeText(
+  role: RoleCapabilityPayload,
+  isLiveSseRole: boolean
+): string {
+  if (isLiveSseRole || role.live_state === 'executing') return 'active';
+  if (!role.implemented) return 'configured only';
+  if (!role.config_enabled) return 'disabled';
+  if (role.implementation_level === 'partial_cloud_only') {
+    return role.effective_cloud_allowed ? 'cloud gate' : 'cloud prohibited';
+  }
+  if (role.readiness_status === 'IMPLEMENTED') return 'implemented';
+  if (role.readiness_status === 'NOT_VERIFIED') return 'not verified';
+  if (role.model_available === false) return 'missing model';
+  return 'unavailable';
+}
+
 export function AgentCollabPanel({
   width,
   models,
   roleAssignments,
+  agentStatus,
+  executionStrategy,
+  activeRoleText,
+  verificationStatus,
   planSteps,
   timeline,
   telemetry,
@@ -107,24 +135,92 @@ export function AgentCollabPanel({
       <div className="panel-scroll">
         {subTab === 'overview' && (
           <div>
+            {(executionStrategy || activeRoleText || verificationStatus) && (
+              <div
+                className="flat-row"
+                style={{
+                  marginBottom: 8,
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-input)',
+                  fontSize: 11,
+                }}
+              >
+                {activeRoleText && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                    <span style={{ color: 'var(--text-dim)' }}>Active Role</span>
+                    <span style={{ color: 'var(--accent)', fontWeight: 500 }}>{activeRoleText}</span>
+                  </div>
+                )}
+                {executionStrategy && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, marginTop: 2 }}>
+                    <span style={{ color: 'var(--text-dim)' }}>Strategy</span>
+                    <span>{executionStrategy}</span>
+                  </div>
+                )}
+                {verificationStatus && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, marginTop: 2 }}>
+                    <span style={{ color: 'var(--text-dim)' }}>Verification</span>
+                    <span style={{ fontWeight: 500 }}>{verificationStatus}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="section-label">
-              <span>Active Model Roles</span>
+              <span>Role Capabilities</span>
               <span>
-                {roleAssignments
-                  ? Object.keys(roleAssignments).length
-                  : models.length}
+                {agentStatus
+                  ? `${agentStatus.distinct_local_models_count} models · ${agentStatus.roles.length} roles`
+                  : roleAssignments
+                    ? Object.keys(roleAssignments).length
+                    : models.length}
               </span>
             </div>
 
-            {roleAssignments && Object.keys(roleAssignments).length > 0
-              ? Object.entries(roleAssignments).map(([roleName, info]) => {
-                  const isCloud = info.is_cloud === 'true';
-                  const matching = models.find((m) => m.id === info.model);
-                  const dotStatus = isCloud
-                    ? 'idle'
-                    : matching?.status ?? 'standby';
+            {agentStatus && (
+              <div
+                style={{
+                  fontSize: 10.5,
+                  color: 'var(--text-dim)',
+                  padding: '2px 2px 6px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                }}
+              >
+                <span>
+                  {agentStatus.local_only_enforced
+                    ? 'Local-only · Cloud prohibited'
+                    : 'Cloud review mode'}
+                </span>
+                <span>
+                  {agentStatus.operational_local_roles_count}/
+                  {agentStatus.implemented_roles_count} ready
+                </span>
+              </div>
+            )}
+
+            {agentStatus && agentStatus.roles.length > 0
+              ? agentStatus.roles.map((r) => {
+                  const sseMatch = Boolean(
+                    activeRoleText &&
+                      activeRoleText.toLowerCase().startsWith(r.role.toLowerCase())
+                  );
+                  const isActiveNow = sseMatch || r.live_state === 'executing';
+                  const dotStatus = isActiveNow
+                    ? 'active'
+                    : r.readiness_status === 'IMPLEMENTED'
+                      ? 'standby'
+                      : 'idle';
+                  const badge = roleBadgeText(r, sseMatch);
                   return (
-                    <div key={roleName} className="compact-model-row">
+                    <div
+                      key={r.role}
+                      className="compact-model-row"
+                      title={`${r.role}: ${r.provider}/${r.model} — ${r.execution_mechanism} [${r.cloud_policy}]`}
+                    >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                         <span className={`status-dot ${dotStatus}`} />
                         <span
@@ -136,36 +232,87 @@ export function AgentCollabPanel({
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {info.model}
+                          {r.model}
                         </span>
                       </div>
-                      <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>
-                        {roleName}
+                      <span
+                        style={{
+                          fontSize: 10,
+                          color: isActiveNow
+                            ? 'var(--accent)'
+                            : r.readiness_status === 'IMPLEMENTED'
+                              ? 'var(--text-muted)'
+                              : 'var(--text-dim)',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {r.role} · {badge}
                       </span>
                     </div>
                   );
                 })
-              : models.map((model) => (
-                  <div key={model.id} className="compact-model-row">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                      <span className={`status-dot ${model.status}`} />
-                      <span
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 500,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
+              : roleAssignments && Object.keys(roleAssignments).length > 0
+                ? Object.entries(roleAssignments).map(([roleName, info]) => {
+                    const isCloud = info.is_cloud === 'true';
+                    const isUnimplemented = info.implemented === 'false';
+                    const matching = models.find((m) => m.id === info.model);
+                    const dotStatus =
+                      isCloud || isUnimplemented
+                        ? 'idle'
+                        : matching?.status ?? 'standby';
+                    const suffix = isCloud
+                      ? ' · cloud prohibited'
+                      : isUnimplemented
+                        ? ' · configured only'
+                        : '';
+                    return (
+                      <div
+                        key={roleName}
+                        className="compact-model-row"
+                        title={info.execution_mechanism ?? `${roleName}: ${info.model}`}
                       >
-                        {model.name}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                          <span className={`status-dot ${dotStatus}`} />
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {info.model}
+                          </span>
+                        </div>
+                        <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>
+                          {roleName}
+                          {suffix}
+                        </span>
+                      </div>
+                    );
+                  })
+                : models.map((model) => (
+                    <div key={model.id} className="compact-model-row">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                        <span className={`status-dot ${model.status}`} />
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 500,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {model.name}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>
+                        {model.role}
                       </span>
                     </div>
-                    <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>
-                      {model.role}
-                    </span>
-                  </div>
-                ))}
+                  ))}
 
             <div className="section-label" style={{ marginTop: 10 }}>
               <span>Execution Checklist</span>

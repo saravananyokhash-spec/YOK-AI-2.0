@@ -56,6 +56,7 @@ class HealthResponse(BaseModel):
     workspace_path: str
     ollama_url: str
     configured_default_model: str
+    terminal_enabled: bool = True
 
 
 class OllamaStatusResponse(BaseModel):
@@ -271,6 +272,8 @@ class BuildRequestPayload(BaseModel):
     max_steps: int = Field(default=40, ge=1, le=100)
     quick: bool = False
     unsaved_paths: list[str] = Field(default_factory=list)
+    original_objective: str | None = None
+    approved_files: list[str] = Field(default_factory=list)
 
 
 class RunStartResponse(BaseModel):
@@ -362,3 +365,134 @@ class RunStatusResponse(BaseModel):
     diffs: list[FileDiffSummary] = Field(default_factory=list)
     pending_approval: ApprovalRequestDetail | None = None
     events: list[StructuredAgentEvent] = Field(default_factory=list)
+
+
+class TerminalCreateRequest(BaseModel):
+    """Request to spawn a persistent user-controlled PowerShell session."""
+
+    cols: int = Field(default=100, ge=20, le=500)
+    rows: int = Field(default=28, ge=5, le=200)
+    title: str | None = Field(default=None, max_length=64)
+
+
+class TerminalSessionSummary(BaseModel):
+    """Safe metadata snapshot for one terminal session (no WS auth token exposed)."""
+
+    session_id: str
+    title: str
+    workspace_path: str
+    workspace_name: str
+    shell: str
+    status: Literal["running", "exited"]
+    exit_code: int | None = None
+    cols: int
+    rows: int
+    created_at: str
+    sandbox_notice: str
+
+
+class TerminalCreateResponse(TerminalSessionSummary):
+    """Response returned once on session creation, including one-session WS token."""
+
+    ws_token: str
+    ws_path: str
+
+
+class TerminalListResponse(BaseModel):
+    """List of active or recently exited Studio terminal sessions."""
+
+    sessions: list[TerminalSessionSummary] = Field(default_factory=list)
+    active_workspace_path: str
+
+
+class TerminalResizeRequest(BaseModel):
+    """Resize dimensions for a running ConPTY terminal session."""
+
+    cols: int = Field(..., ge=20, le=500)
+    rows: int = Field(..., ge=5, le=200)
+
+
+class TerminalActionResponse(BaseModel):
+    """Confirmation of a terminal lifecycle or control action."""
+
+    session_id: str
+    status: str
+    detail: str = ""
+
+
+class RegisteredAgentStatusPayload(BaseModel):
+    """Registered or standalone BaseAgent implementation status."""
+
+    agent_id: str
+    name: str
+    role: str
+    kind: Literal["diagnostic", "production_specialist", "pipeline_worker"]
+    implemented: bool
+    registered_in_default_registry: bool
+    state: str
+    enabled: bool
+    capabilities: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    execution_mechanism: str
+
+
+class RoleCapabilityPayload(BaseModel):
+    """Unified runtime and capability status for one operational or planned role."""
+
+    role: str
+    provider: str
+    model: str
+    role_source: str
+    model_source: str
+    is_cloud: bool
+    implemented: bool
+    implementation_level: Literal["implemented", "partial_cloud_only", "not_implemented"]
+    config_enabled: bool
+    model_available: bool | None = None
+    global_cloud_enabled: bool
+    effective_cloud_allowed: bool
+    cloud_policy: str
+    execution_mechanism: str
+    live_state: Literal["idle", "executing"] = "idle"
+    live_run_id: str | None = None
+    readiness_status: Literal[
+        "IMPLEMENTED",
+        "CONFIGURED_ONLY",
+        "DISABLED",
+        "UNAVAILABLE",
+        "NOT_IMPLEMENTED",
+        "NOT_VERIFIED",
+    ]
+
+
+class LocalModelRoleGroupPayload(BaseModel):
+    """Mapping from one distinct local Ollama model to the specialized roles it serves."""
+
+    provider: str = "ollama"
+    model: str
+    installed: bool | None = None
+    roles: list[str] = Field(default_factory=list)
+    implemented_roles: list[str] = Field(default_factory=list)
+    configured_only_roles: list[str] = Field(default_factory=list)
+
+
+class AgentsStatusResponse(BaseModel):
+    """Unified Studio capability status for registered agents and pipeline roles."""
+
+    cli_source_path: str
+    local_only_enforced: bool
+    global_cloud_enabled: bool
+    ollama_url: str
+    ollama_checked: bool
+    ollama_connected: bool
+    ollama_error: str | None = None
+    installed_local_models: list[str] = Field(default_factory=list)
+    registered_agents: list[RegisteredAgentStatusPayload] = Field(default_factory=list)
+    roles: list[RoleCapabilityPayload] = Field(default_factory=list)
+    local_model_groups: list[LocalModelRoleGroupPayload] = Field(default_factory=list)
+    distinct_local_models_count: int = 0
+    implemented_roles_count: int = 0
+    operational_local_roles_count: int = 0
+    active_run_id: str | None = None
+    active_run_mode: str | None = None
+    active_role: str | None = None

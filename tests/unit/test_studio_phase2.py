@@ -142,6 +142,14 @@ def test_plan_mode_read_only_and_sse_streaming(tmp_path: Path, monkeypatch) -> N
     assert body["plan"]["objective"] == "Update greet return message cleanly"
     assert "src/main.py" in body["plan"]["inspected_files"]
     assert len(body["plan"]["steps"]) == 2
+    plan_md = body["plan"]["plan_markdown"]
+    for heading in (
+        "**Architecture:**",
+        "**Affected Files:**",
+        "**Tasks:**",
+        "**Validation Approach:**",
+    ):
+        assert heading in plan_md
     assert body["diffs"] == []
 
     # Verify zero filesystem mutations occurred
@@ -301,26 +309,97 @@ def test_build_approval_concurrency_committed_diffs_and_cancel(
     assert "'old'" in diff["before_content"]
     assert "'updated'" in diff["after_content"]
 
-    # Now test true deferred cancellation status ("stopping" until worker stops)
-    gate_enter.clear()
-    gate_release.clear()
-    start2 = client.post(
+    # Verify plan -> approve & build preserves original_objective & approved_files scope
+    captured_tasks: list[str] = []
+
+    def plan_build_executor(
+        task, workspace, config, router, approve, **kwargs
+    ) -> MultiModelResult:
+        captured_tasks.append(task)
+        assert approve("modify", ("src/main.py",)) is True
+        ev = VerificationEvidence(verification_status="STATICALLY_VERIFIED")
+        res = AgentRunResult(
+            task=task,
+            workspace=str(workspace),
+            final_state=AgentState.COMPLETED,
+            step_count=1,
+            max_steps=40,
+            final_message="Built from approved plan.",
+            evidence=ev,
+        )
+        return MultiModelResult(res, [], {})
+
+    rm2 = StudioRunManager(
+        registry_factory=registry_factory,
+        build_executor=plan_build_executor,
+    )
+    svc2 = StudioBackendService(initial_workspace=ws, run_manager=rm2)
+    client2 = TestClient(create_studio_app(service=svc2))
+    res_pb = client2.post(
+        "/api/build?wait=true",
+        json={
+            "prompt": "Revised notes: keep signature compatible",
+            "approval_scope": "manual",
+            "original_objective": "Update greet return message cleanly",
+            "approved_files": ["src/main.py"],
+        },
+        headers=STUDIO_HEADERS,
+    )
+    assert res_pb.status_code == 200
+    assert res_pb.json()["status"] == "completed"
+    assert "Update greet return message cleanly" in captured_tasks[-1]
+    assert "Revised notes: keep signature compatible" in captured_tasks[-1]
+
+    # Now test cancellation after partial write stops further edits and reports committed diff
+    partial_enter = threading.Event()
+    partial_release = threading.Event()
+
+    def partial_cancel_executor(
+        task, workspace, config, router, approve, **kwargs
+    ) -> MultiModelResult:
+        (workspace / "src" / "partial.py").write_text("x = 1\n", encoding="utf-8")
+        partial_enter.set()
+        partial_release.wait(timeout=2.0)
+        assert approve("modify", ("src/main.py",)) is False
+        ev = VerificationEvidence(verification_status="CANCELLED")
+        res = AgentRunResult(
+            task=task,
+            workspace=str(workspace),
+            final_state=AgentState.FAILED,
+            step_count=1,
+            max_steps=40,
+            final_message="Cancelled after partial write",
+            evidence=ev,
+        )
+        return MultiModelResult(res, [], {})
+
+    rm3 = StudioRunManager(
+        registry_factory=registry_factory,
+        build_executor=partial_cancel_executor,
+    )
+    svc3 = StudioBackendService(initial_workspace=ws, run_manager=rm3)
+    client3 = TestClient(create_studio_app(service=svc3))
+    start2 = client3.post(
         "/api/build",
-        json={"prompt": "Slow run to cancel", "approval_scope": "manual"},
+        json={"prompt": "Slow run to cancel", "approval_scope": "safe-auto"},
         headers=STUDIO_HEADERS,
     )
     run2 = start2.json()["run_id"]
-    assert gate_enter.wait(timeout=3.0)
-    cancel_res = client.post(f"/api/runs/{run2}/cancel", headers=STUDIO_HEADERS).json()
+    assert partial_enter.wait(timeout=3.0)
+    cancel_res = client3.post(f"/api/runs/{run2}/cancel", headers=STUDIO_HEADERS).json()
     assert cancel_res["cancel_requested"] is True
     assert cancel_res["status"] == "stopping"
-    gate_release.set()
+    partial_release.set()
     for _ in range(40):
-        snap2 = client.get(f"/api/runs/{run2}").json()
+        snap2 = client3.get(f"/api/runs/{run2}").json()
         if snap2["status"] == "cancelled":
             break
         time.sleep(0.05)
     assert snap2["status"] == "cancelled"
+    assert any(
+        d["file_path"] == "src/partial.py" and d["commit_state"] == "committed"
+        for d in snap2["diffs"]
+    )
 
 
 def test_restricted_shell_command_blocks_arbitrary_and_app_launches(tmp_path: Path) -> None:

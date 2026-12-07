@@ -10,9 +10,11 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from yok_ai import __version__
-from yok_ai.config import YokConfig, get_config_path, load_config, resolve_role_model
+from yok_ai.capabilities import build_system_capability_report
+from yok_ai.config import YokConfig, get_config_path, load_config
 from yok_ai.llm.exceptions import LLMConnectionError, LLMError, LLMTimeoutError
 from yok_ai.llm.ollama import OllamaClient
 from yok_ai.llm.schemas import ChatMessage, ChatRequest, Role
@@ -24,6 +26,7 @@ from yok_ai.studio_api.runs import (
     StudioRunRecord,
 )
 from yok_ai.studio_api.schemas import (
+    AgentsStatusResponse,
     ApprovalDecisionResponse,
     BuildRequestPayload,
     ChatMessagePayload,
@@ -41,6 +44,12 @@ from yok_ai.studio_api.schemas import (
     PlanRequestPayload,
     RunCancelResponse,
     StructuredAgentEvent,
+    TerminalActionResponse,
+    TerminalCreateRequest,
+    TerminalCreateResponse,
+    TerminalListResponse,
+    TerminalResizeRequest,
+    TerminalSessionSummary,
     WorkspaceInfoResponse,
     WorkspaceTreeNode,
     WorkspaceTreeResponse,
@@ -49,6 +58,10 @@ from yok_ai.studio_api.security import (
     detect_language,
     reject_cloud_model,
     validate_local_ollama_url,
+)
+from yok_ai.studio_api.terminal import (
+    StudioTerminalManager,
+    TerminalSessionRecord,
 )
 from yok_ai.tools.mvp import IGNORED, MAX_FILE_BYTES, entries, protected, safe_path
 from yok_ai.tools.sandbox import WorkspaceSecurityError, validate_workspace_path
@@ -143,6 +156,7 @@ class StudioBackendService:
         initial_workspace: Path | None = None,
         ollama_client_factory: Callable[..., OllamaClient] | None = None,
         run_manager: StudioRunManager | None = None,
+        terminal_manager: StudioTerminalManager | None = None,
     ) -> None:
         root = (initial_workspace or Path.cwd()).expanduser().resolve()
         if not root.exists() or not root.is_dir():
@@ -156,6 +170,7 @@ class StudioBackendService:
             lambda **kwargs: OllamaClient(**kwargs)
         )
         self._run_manager = run_manager or StudioRunManager()
+        self._terminal_manager = terminal_manager or StudioTerminalManager()
 
     @property
     def workspace_root(self) -> Path:
@@ -255,53 +270,86 @@ class StudioBackendService:
             with contextlib.suppress(Exception):
                 client.close()
 
+    def _probe_ollama_infos(self, base_url: str) -> tuple[bool, list[Any], str | None]:
+        client = self._ollama_client_factory(base_url=base_url, timeout=5.0, max_retries=0)
+        try:
+            infos = client.list_models()
+            return True, list(infos or []), None
+        except Exception as exc:
+            return False, [], str(exc)
+        finally:
+            with contextlib.suppress(Exception):
+                client.close()
+
+    def get_agents_status(self) -> AgentsStatusResponse:
+        cfg = self._load_yok_config()
+        base_url = self._validated_ollama_url(cfg)
+        connected, installed_infos, err_msg = self._probe_ollama_infos(base_url)
+        installed_names = [
+            (getattr(info, "name", None) or getattr(info, "model", None) or "").strip()
+            for info in installed_infos
+        ]
+        cap = build_system_capability_report(
+            cfg,
+            local_only=True,
+            ollama_connected=connected,
+            installed_models=[n for n in installed_names if n],
+            ollama_error=err_msg,
+            ollama_url_override=base_url,
+            live_telemetry=self._run_manager.get_live_role_telemetry(),
+        )
+        return AgentsStatusResponse.model_validate(cap.model_dump())
+
     def get_models(self) -> ModelsResponse:
         cfg = self._load_yok_config()
         base_url = self._validated_ollama_url(cfg)
+        connected, installed_infos, err_msg = self._probe_ollama_infos(base_url)
+        installed_names = [
+            (getattr(info, "name", None) or getattr(info, "model", None) or "").strip()
+            for info in installed_infos
+        ]
+        cap = build_system_capability_report(
+            cfg,
+            local_only=True,
+            ollama_connected=connected,
+            installed_models=[n for n in installed_names if n],
+            ollama_error=err_msg,
+            ollama_url_override=base_url,
+            live_telemetry=self._run_manager.get_live_role_telemetry(),
+        )
+
         configured_roles: dict[str, str] = {
             "planner": cfg.models.planner,
             "coder": cfg.models.coder,
             "local": cfg.models.local.model,
         }
         role_assignments: dict[str, dict[str, str]] = {}
-        for role_name in (
-            "requirements",
-            "architect",
-            "developer",
-            "debugger",
-            "documentation",
-            "qa",
-        ):
-            try:
-                resolved_role = resolve_role_model(role_name, cfg)
-                role_assignments[role_name] = {
-                    "provider": resolved_role.provider,
-                    "model": resolved_role.model,
-                    "is_cloud": "true" if resolved_role.cloud_required else "false",
-                }
-                if resolved_role.provider == "ollama":
-                    configured_roles[role_name] = resolved_role.model
-            except Exception:
-                continue
+        for role_item in cap.roles:
+            role_assignments[role_item.role] = {
+                "provider": role_item.provider,
+                "model": role_item.model,
+                "is_cloud": "true" if role_item.is_cloud else "false",
+                "implemented": "true" if role_item.implemented else "false",
+                "implementation_level": role_item.implementation_level,
+                "readiness_status": role_item.readiness_status,
+                "config_enabled": "true" if role_item.config_enabled else "false",
+                "model_available": (
+                    "unknown"
+                    if role_item.model_available is None
+                    else ("true" if role_item.model_available else "false")
+                ),
+                "cloud_policy": role_item.cloud_policy,
+                "execution_mechanism": role_item.execution_mechanism,
+                "live_state": role_item.live_state,
+            }
+            if not role_item.is_cloud:
+                configured_roles[role_item.role] = role_item.model
 
         roles_by_model: dict[str, list[str]] = {}
         for role_name, model_name in configured_roles.items():
             clean = (model_name or "").strip()
             if clean:
                 roles_by_model.setdefault(clean, []).append(role_name)
-
-        client = self._ollama_client_factory(base_url=base_url, timeout=5.0, max_retries=0)
-        installed_infos = []
-        connected = False
-        err_msg: str | None = None
-        try:
-            installed_infos = client.list_models()
-            connected = True
-        except Exception as exc:
-            err_msg = str(exc)
-        finally:
-            with contextlib.suppress(Exception):
-                client.close()
 
         summaries: list[ModelSummary] = []
         seen: set[str] = set()
@@ -836,3 +884,59 @@ class StudioBackendService:
             return self._run_manager.resolve_approval(run_id, approval_id, approved)
         except StudioRunNotFoundError as exc:
             raise StudioNotFoundError(str(exc)) from exc
+
+    # ---- Manual User Terminal Subsystem (strictly separate from AI agents) ----
+
+    def list_terminals(self) -> TerminalListResponse:
+        sessions = [
+            TerminalSessionSummary(**item) for item in self._terminal_manager.list_sessions()
+        ]
+        return TerminalListResponse(
+            sessions=sessions,
+            active_workspace_path=str(self.workspace_root),
+        )
+
+    def create_terminal(self, payload: TerminalCreateRequest) -> TerminalCreateResponse:
+        rec = self._terminal_manager.create_session(
+            self.workspace_root,
+            cols=payload.cols,
+            rows=payload.rows,
+            title=payload.title,
+        )
+        summary = rec.to_summary_dict()
+        return TerminalCreateResponse(
+            **summary,
+            ws_token=rec.ws_token,
+            ws_path=f"/api/terminals/{rec.session_id}/ws",
+        )
+
+    def get_terminal_record(self, session_id: str) -> TerminalSessionRecord:
+        return self._terminal_manager.get_session(session_id)
+
+    def resize_terminal(
+        self, session_id: str, payload: TerminalResizeRequest
+    ) -> TerminalActionResponse:
+        cols, rows = self._terminal_manager.resize(session_id, payload.cols, payload.rows)
+        return TerminalActionResponse(
+            session_id=session_id,
+            status="resized",
+            detail=f"{cols}x{rows}",
+        )
+
+    def interrupt_terminal(self, session_id: str) -> TerminalActionResponse:
+        self._terminal_manager.interrupt(session_id)
+        return TerminalActionResponse(
+            session_id=session_id,
+            status="interrupted",
+            detail="Sent Ctrl+C interrupt signal.",
+        )
+
+    def write_terminal_input(self, session_id: str, data: str) -> None:
+        self._terminal_manager.write_input(session_id, data)
+
+    def close_terminal(self, session_id: str) -> TerminalActionResponse:
+        res = self._terminal_manager.close_session(session_id)
+        return TerminalActionResponse(**res)
+
+    def close(self) -> None:
+        self._terminal_manager.shutdown()

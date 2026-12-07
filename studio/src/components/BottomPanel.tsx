@@ -8,7 +8,7 @@ import {
   Terminal as TerminalIcon,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useState, type RefObject } from 'react';
 import type {
   ApprovalRequestDetail,
   RoleAssignmentInfo,
@@ -28,7 +28,7 @@ import type {
   VirtualFile,
 } from '../types/studio';
 import { ChatPanel } from './ChatPanel';
-import { TerminalPanel } from './TerminalPanel';
+import { TerminalPanel, type TerminalPanelHandle } from './TerminalPanel';
 
 interface BottomPanelProps {
   height: number;
@@ -36,11 +36,9 @@ interface BottomPanelProps {
   activeTab: BottomTabId;
   theme: ThemeMode;
   workspaceName: string;
-  gitBranch: string | null;
+  workspacePath: string;
   workspacePaths: string[];
   backendConnected: boolean;
-  ollamaConnected: boolean;
-  onReadFile: (path: string) => Promise<string | null>;
   sessions: ChatSession[];
   activeSessionId: string;
   activeMode: AgentMode;
@@ -58,7 +56,8 @@ interface BottomPanelProps {
   outputLines: OutputLine[];
   problems: ProblemItem[];
   logs: EngineLogEntry[];
-  terminalFeed: string[];
+  terminalRef?: RefObject<TerminalPanelHandle | null>;
+  onWorkspaceActivity?: () => void;
   onSelectTab: (tab: BottomTabId) => void;
   onToggleCollapse: () => void;
   onSelectSession: (id: string) => void;
@@ -75,7 +74,11 @@ interface BottomPanelProps {
     quickAction?: QuickActionId,
     modeOverride?: AgentMode
   ) => void;
-  onBuildFromPlan?: (planPrompt: string) => void;
+  onBuildFromPlan?: (
+    planPrompt: string,
+    approvedFiles?: string[],
+    originalObjective?: string
+  ) => void;
   onApprovalDecision?: (approvalId: string, approved: boolean) => void;
   onStopStreaming: () => void;
   onOpenDiff: (diffId: string) => void;
@@ -88,11 +91,9 @@ export function BottomPanel({
   activeTab,
   theme,
   workspaceName,
-  gitBranch,
+  workspacePath,
   workspacePaths,
   backendConnected,
-  ollamaConnected,
-  onReadFile,
   sessions,
   activeSessionId,
   activeMode,
@@ -110,7 +111,8 @@ export function BottomPanel({
   outputLines,
   problems,
   logs,
-  terminalFeed,
+  terminalRef,
+  onWorkspaceActivity,
   onSelectTab,
   onToggleCollapse,
   onSelectSession,
@@ -258,21 +260,18 @@ export function BottomPanel({
             style={{
               flex: 1,
               minHeight: 0,
-              display: activeTab === 'terminal' ? 'block' : 'none',
+              display: activeTab === 'terminal' ? 'flex' : 'none',
+              flexDirection: 'column',
             }}
           >
             <TerminalPanel
+              ref={terminalRef}
               theme={theme}
               workspaceName={workspaceName}
-              gitBranch={gitBranch}
-              workspacePaths={workspacePaths}
+              workspacePath={workspacePath}
               backendConnected={backendConnected}
-              ollamaConnected={ollamaConnected}
-              configuredModel={selectedModelId}
-              onReadFile={onReadFile}
-              files={files}
-              externalFeed={terminalFeed}
               visible={activeTab === 'terminal' && !collapsed}
+              onWorkspaceActivity={onWorkspaceActivity}
             />
           </div>
 
